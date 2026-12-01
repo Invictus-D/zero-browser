@@ -1,0 +1,141 @@
+# Project artifacts
+/.idea/*
+!/.idea/codeStyles/
+/wpeview/src/main/cpp/imported/
+/wpeview/src/main/jniLibs/
+/wpeview/src/main/assets/gstreamer-1.0
+/wpeview/src/main/assets/gio
+/wpeview/src/main/assets/injected-bundles
+/wpeview/src/main/java/org/freedesktop/gstreamer
+/tools/minibrowser/src/main/resources/
+
+# Gradle artifacts
+.gradle/
+local.properties
+captures/
+.externalNativeBuild/
+.cxx/
+
+# CMake artifacts
+CMakeLists.txt.user
+CMakeCache.txt
+CMakeFiles
+CMakeScripts
+Testing
+Makefile
+cmake_install.cmake
+install_manifest.txt
+compile_commands.json
+CTestTestfile.cmake
+_deps
+.cache/
+
+# Python artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build artifacts
+build*/
+obj/
+bin/
+Debug/
+Release/
+Properties/
+*.pdb
+
+# IDE auto-generated files
+cmake-*/
+.vs/
+.vscode/
+ipch/
+nbproject/
+nbbuild/
+nbdist/
+DerivedData/
+xcuserdata/
+~*
+*.booproj
+*.log
+*.opensdf
+*.pidb
+*.projitems
+*.sdf
+*.shproj
+*.suo
+*.svd
+*.tmp
+*.user
+*.userprefs
+*.moved-aside
+*.xccheckout
+*.xcscmblueprint
+*.iml
+*.db
+*.opendb
+*.sln
+*.vcxproj*
+
+# Vim artifacts
+[._]*.s[a-v][a-z]
+[._]*.sw[a-p]
+[._]s[a-v][a-z]
+[._]sw[a-p]
+Session.vim
+.netrwhist
+tags
+
+# Patch/diff artifacts
+*.diff
+*.orig
+*.patch
+!/webdrivertests/patches/*.patch
+*.rej
+interdiff*.txt
+
+# Linux artifacts
+\#*\#
+*~
+*.swo
+*.swp
+core
+
+# Mac artifacts
+._*
+.DS*
+*.DS_Store
+.AppleDouble
+.LSOverride
+.DocumentRevisions-V100
+.fseventsd
+.project
+.Spotlight-V100
+.Trashes
+.TemporaryItems
+.VolumeIcon.icns
+.com.apple.timemachine.donotpresent
+.AppleDB
+.AppleDesktop
+Network Trash Folder
+Temporary Items
+.apdisk
+
+# Windows artifacts
+$RECYCLE.BIN/
+*.lnk
+*.cab
+*.msi
+*.msm
+*.msp
+ehthumbs.db
+ehthumbs_vista.db
+[Tt]humbs.db
+*.stackdump
+Desktop.ini
+
+# Release signing & distribution artifacts
+keystore.properties
+*.jks
+*.keystore
+dist/

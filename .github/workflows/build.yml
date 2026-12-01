@@ -1,0 +1,119 @@
+name: Build
+on:
+  workflow_call:
+    inputs:
+      build_type:
+        required: true
+        type: string
+  push:
+    branches:
+      - perf/smoothness-engine
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: "Gradle build type (Debug for test APK, Release for release APK)"
+        required: false
+        default: "Debug"
+        type: choice
+        options:
+          - Debug
+          - Release
+
+jobs:
+  build-code:
+    runs-on: ubuntu-24.04
+    env:
+      BUILD_TYPE: ${{ inputs.build_type || 'Debug' }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: "2G"
+    steps:
+      - name: Carve-out Disk Space
+        run: |
+          sudo rm -rf /usr/share/{dotnet,swift} /usr/local/.ghcup /usr/local/julia*
+          sudo rm -rf /usr/local/share/{chromium,powershell} /opt/{microsoft,google,az}
+
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: ccache-${{ runner.os }}-arm64-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ runner.os }}-arm64-
+
+      - name: Install ccache
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ccache
+
+      - name: Cache WPE Bootstrap Dependencies
+        id: cache-wpe-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            wpeview/src/main/cpp/imported
+            wpeview/src/main/jniLibs/arm64-v8a
+          key: wpe-deps-2.55.0.10-arm64-v1
+
+      - name: Fetch Dependencies (WPE Bootstrap)
+        if: steps.cache-wpe-deps.outputs.cache-hit != 'true'
+        run: python3 tools/scripts/bootstrap.py -a arm64
+
+      - name: Java™ Setup
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Gradle Setup
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          cache-provider: basic
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
+        with:
+          log-accepted-android-sdk-licenses: false
+          packages: "platform-tools cmake;3.31.1 ndk;29.0.14206865"
+
+      - name: Rust Setup
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Cache Cargo & Rust Target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/adblock-ffi/target
+          key: cargo-arm64-${{ hashFiles('rust/adblock-ffi/Cargo.lock') }}
+          restore-keys: |
+            cargo-arm64-
+
+      - name: Build Rust Adblock Library
+        working-directory: rust/adblock-ffi
+        run: |
+          export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+          export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+          command -v cargo-ndk >/dev/null 2>&1 || cargo install cargo-ndk --locked
+          cargo ndk -t arm64-v8a -o ../../wpeview/src/main/jniLibs build --release
+
+      - name: Build Zero Browser Test APK
+        run: |
+          ccache -z
+          ./gradlew :apps:zero:assemble${{ env.BUILD_TYPE }} \
+            -Pandroid.externalNativeBuild.cmake.arguments="-DCMAKE_C_COMPILER_LAUNCHER=ccache,-DCMAKE_CXX_COMPILER_LAUNCHER=ccache"
+          ccache -s
+
+      - name: Check 16 KB Page Alignment
+        run: python3 tools/scripts/check-16kb-alignment.py apps/zero/build/outputs/apk/**/*.apk
+
+      - name: Save Zero Browser APK Artifact
+        uses: actions/upload-artifact@v6
+        with:
+          name: zero-browser-${{ env.BUILD_TYPE }}
+          path: apps/zero/build/outputs/apk/**/*.apk

@@ -1,0 +1,60 @@
+plugins {
+    alias libs.plugins.android.application
+    alias libs.plugins.kotlin.android
+}
+
+android {
+    namespace = "org.zero.browser"
+    compileSdk = libs.versions.target.android.sdk.get().toInteger()
+    buildToolsVersion = libs.versions.android.sdk.build.tools.get()
+
+    defaultConfig {
+        applicationId = "org.zero.browser"
+        minSdk = libs.versions.min.android.sdk.get().toInteger()
+        targetSdk = libs.versions.target.android.sdk.get().toInteger()
+        versionCode = libs.versions.app.version.code.get().toInteger()
+        versionName = libs.versions.app.version.name.get()
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled true
+            shrinkResources true
+            proguardFiles getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro"
+        }
+    }
+
+    buildFeatures {
+        buildConfig = true
+    }
+
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(17)
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+
+    splits {
+        abi {
+            enable true
+            reset()
+            include "arm64-v8a"
+        }
+    }
+}
+
+dependencies {
+    implementation project(":wpeview")
+    implementation libs.androidx.appcompat
+    implementation libs.androidx.core.ktx
+    implementation libs.androidx.work.runtime
+    implementation libs.android.material
+    runtimeOnly libs.openxr.loader
+    testImplementation libs.junit
+}

@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Monochrome Material 3 Palette (Light) -->
+    <color name="zero_background">#FFFFFF</color>
+    <color name="zero_surface">#F5F5F5</color>
+    <color name="zero_surface_container_lowest">#FFFFFF</color>
+    <color name="zero_surface_container_low">#F8F8F8</color>
+    <color name="zero_surface_container">#F0F0F0</color>
+    <color name="zero_surface_container_high">#E8E8E8</color>
+    <color name="zero_surface_container_highest">#DFDFDF</color>
+    <color name="zero_surface_variant">#E6E6E6</color>
+    <color name="zero_text">#121212</color>
+    <color name="zero_hint">#707070</color>
+    <color name="zero_outline">#757575</color>
+    <color name="zero_outline_variant">#C6C6C6</color>
+    <color name="zero_primary">#000000</color>
+    <color name="zero_on_primary">#FFFFFF</color>
+    <color name="zero_primary_container">#E0E0E0</color>
+    <color name="zero_on_primary_container">#000000</color>
+    <color name="zero_secondary">#424242</color>
+    <color name="zero_on_secondary">#FFFFFF</color>
+    <color name="zero_secondary_container">#EAEAEA</color>
+    <color name="zero_on_secondary_container">#1A1A1A</color>
+    <color name="zero_accent">#000000</color>
+    <color name="zero_error">#BA1A1A</color>
+    <color name="zero_on_error">#FFFFFF</color>
+</resources>

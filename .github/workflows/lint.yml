@@ -1,0 +1,46 @@
+name: Lint
+on:
+  workflow_call:
+    inputs:
+      build_type:
+        required: true
+        type: string
+
+jobs:
+  lint-checks:
+      runs-on: ubuntu-24.04
+      steps:
+        - name: Checkout
+          uses: actions/checkout@v6
+        - name: Fetch Dependencies (WPE Bootstrap)
+          run: python3 tools/scripts/bootstrap.py -a all
+        - name: Java™ Setup
+          uses: actions/setup-java@v5
+          with:
+            distribution: temurin
+            java-version: 17
+        - name: Gradle Setup
+          uses: gradle/actions/setup-gradle@v6
+          with:
+            cache-provider: basic
+        - name: Setup Android SDK
+          uses: android-actions/setup-android@v4
+          with:
+            log-accepted-android-sdk-licenses: false
+            packages: "platform-tools cmake;3.31.1 ndk;29.0.14206865"
+        - name: Rust Setup
+          uses: dtolnay/rust-toolchain@stable
+          with:
+            targets: aarch64-linux-android,x86_64-linux-android
+        - name: Run Rust Adblock Unit Tests
+          working-directory: rust/adblock-ffi
+          run: cargo test --locked
+        - name: Build Rust Adblock Library
+          working-directory: rust/adblock-ffi
+          run: |
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+            export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+            cargo install cargo-ndk --locked
+            cargo ndk -t arm64-v8a -t x86_64 -o ../../wpeview/src/main/jniLibs build --release
+        - name: Lint checks
+          run: ./gradlew lint${{ inputs.build_type }}

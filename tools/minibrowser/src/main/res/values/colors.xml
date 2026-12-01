@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="black">#FF0F0F0F</color>
+    <color name="light_grey_10">#FFF9F9FB</color>
+    <color name="light_grey_30">#FFE0E0E6</color>
+    <color name="dark_grey_05">#FF5B5B66</color>
+    <color name="dark_grey_90">#FF15141A</color>
+    <color name="violet_70">#FF592ACB</color>
+</resources>

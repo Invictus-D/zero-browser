@@ -1,0 +1,11 @@
+{
+    "repository": "https://github.com/WebKit/WebKit.git",
+    "revision": "6cef180fb58a8d1d0e576fa1187847d1bfd7ef12",
+    "paths": [
+        "WebDriverTests",
+        "Tools/Scripts/webkitpy",
+        "Tools/Scripts/libraries",
+        "LayoutTests/imported/w3c/web-platform-tests/docs",
+        "LayoutTests/imported/w3c/web-platform-tests/tools"
+    ]
+}

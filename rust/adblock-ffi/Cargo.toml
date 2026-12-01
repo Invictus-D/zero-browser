@@ -1,0 +1,13 @@
+[package]
+name = "zero-adblock-ffi"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "zero_adblock"
+crate-type = ["cdylib"]
+
+[dependencies]
+adblock = { version = "0.13.6", default-features = false, features = ["content-blocking", "embedded-domain-resolver", "full-regex-handling"] }
+base64 = "0.23"
+serde_json = "1"

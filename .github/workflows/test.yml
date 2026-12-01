@@ -1,0 +1,79 @@
+name: Test
+on: workflow_call
+
+jobs:
+  instrumentation-tests:
+      runs-on: ubuntu-24.04
+      steps:
+        - name: Carve-out Disk Space
+          run: |
+            sudo rm -rf /usr/share/{dotnet,swift} /usr/local/.ghcup /usr/local/julia*
+            sudo rm -rf /usr/local/share/{chromium,powershell} /opt/{microsoft,google,az}
+        - name: Checkout
+          uses: actions/checkout@v6
+        - name: Java™ Setup
+          uses: actions/setup-java@v5
+          with:
+            distribution: temurin
+            java-version: 17
+        - name: Gradle Setup
+          uses: gradle/actions/setup-gradle@v6
+          with:
+            cache-provider: basic
+        - name: Fetch Dependencies (WPE Bootstrap)
+          run: python3 tools/scripts/bootstrap.py -a x86_64
+        - name: Setup Android SDK
+          uses: android-actions/setup-android@v4
+          with:
+            log-accepted-android-sdk-licenses: false
+            packages: "platform-tools cmake;3.31.1 ndk;29.0.14206865"
+        - name: Rust Setup
+          uses: dtolnay/rust-toolchain@stable
+          with:
+            targets: x86_64-linux-android
+        - name: Build Rust Adblock Library
+          working-directory: rust/adblock-ffi
+          run: |
+            export ANDROID_NDK_HOME="$ANDROID_HOME/ndk/29.0.14206865"
+            export ANDROID_NDK_ROOT="$ANDROID_NDK_HOME"
+            cargo install cargo-ndk --locked
+            cargo ndk -t x86_64 -o ../../wpeview/src/main/jniLibs build --release
+        - name: Run Zero Browser app unit tests
+          run: ./gradlew :apps:zero:testDebugUnitTest --stacktrace
+        - name: Enable KVM
+          run: |
+            echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+            sudo udevadm control --reload-rules
+            sudo udevadm trigger --name-match=kvm
+        - name: Run Instrumentation Tests
+          uses: reactivecircus/android-emulator-runner@v2
+          with:
+            api-level: 35
+            arch: x86_64
+            emulator-build: 16428233
+            cmake: 3.31.1
+            target: google_apis
+            force-avd-creation: false
+            emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
+            disable-animations: true
+            pre-emulator-launch-script: ./gradlew wpeview:assembleDebug wpeview:assembleDebugAndroidTest
+            # One line for the runner, which runs each line in a shell of its own. The logcat goes with the results.
+            script: >-
+              adb logcat -c;
+              adb logcat -v threadtime > logcat.txt 2>&1 < /dev/null &
+              ./gradlew wpeview:connectedDebugAndroidTest --stacktrace
+        - name: Create Test Summary
+          if: always()
+          uses: test-summary/action@v2
+          with:
+            paths: "**/*est-results/**/*.xml"
+            show: "pass, fail, skip"
+        - name: Save Test Results
+          if: always()
+          uses: actions/upload-artifact@v6
+          with:
+            name: instrumentation-test-results
+            path: |
+              wpeview/build/outputs/androidTest-results/
+              wpeview/build/reports/androidTests/
+              logcat.txt

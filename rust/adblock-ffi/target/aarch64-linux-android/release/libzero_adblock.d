@@ -1,0 +1,1 @@
+/home/user/Development/wpe-android/rust/adblock-ffi/target/aarch64-linux-android/release/libzero_adblock.so: /home/user/Development/wpe-android/rust/adblock-ffi/src/lib.rs /home/user/Development/wpe-android/rust/adblock-ffi/src/page_runtime.rs /home/user/Development/wpe-android/rust/adblock-ffi/src/resources.rs

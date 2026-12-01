@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="ZeroBrowserTheme" parent="Theme.Material3.DayNight.NoActionBar">
+        <item name="android:fontFamily">sans-serif</item>
+
+        <!-- Monochrome Material 3 Palette Roles -->
+        <item name="colorPrimary">@color/zero_primary</item>
+        <item name="colorOnPrimary">@color/zero_on_primary</item>
+        <item name="colorPrimaryContainer">@color/zero_primary_container</item>
+        <item name="colorOnPrimaryContainer">@color/zero_on_primary_container</item>
+        <item name="colorSecondary">@color/zero_secondary</item>
+        <item name="colorOnSecondary">@color/zero_on_secondary</item>
+        <item name="colorSecondaryContainer">@color/zero_secondary_container</item>
+        <item name="colorOnSecondaryContainer">@color/zero_on_secondary_container</item>
+        <item name="colorSurface">@color/zero_surface</item>
+        <item name="colorOnSurface">@color/zero_text</item>
+        <item name="colorSurfaceVariant">@color/zero_surface_variant</item>
+        <item name="colorOnSurfaceVariant">@color/zero_hint</item>
+        <item name="colorSurfaceContainer">@color/zero_surface_container</item>
+        <item name="colorSurfaceContainerHigh">@color/zero_surface_container_high</item>
+        <item name="colorSurfaceContainerHighest">@color/zero_surface_container_highest</item>
+        <item name="colorSurfaceContainerLow">@color/zero_surface_container_low</item>
+        <item name="colorSurfaceContainerLowest">@color/zero_surface_container_lowest</item>
+        <item name="colorOutline">@color/zero_outline</item>
+        <item name="colorOutlineVariant">@color/zero_outline_variant</item>
+        <item name="colorError">@color/zero_error</item>
+        <item name="colorOnError">@color/zero_on_error</item>
+
+        <!-- Window & Edge-to-Edge -->
+        <item name="android:windowBackground">@color/zero_background</item>
+        <item name="android:statusBarColor">@color/zero_background</item>
+        <item name="android:navigationBarColor">@color/zero_background</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:colorAccent">@color/zero_primary</item>
+    </style>
+</resources>

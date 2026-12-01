@@ -1,0 +1,62 @@
+{
+  "sources": {
+    "EasyList": {
+      "downloaded_bytes": 2095042,
+      "lines": 79745,
+      "accepted_before_deduplication": 47314,
+      "ignored_comments_or_exceptions": 14670,
+      "unsupported_network_pattern": 3381,
+      "unsupported_cosmetic": 11231,
+      "domain_rules_seen": 50463,
+      "unsupported_options": 3149
+    },
+    "EasyPrivacy": {
+      "downloaded_bytes": 1514327,
+      "lines": 57327,
+      "accepted_before_deduplication": 47469,
+      "ignored_comments_or_exceptions": 1302,
+      "unsupported_network_pattern": 8389,
+      "domain_rules_seen": 47594,
+      "unsupported_options": 125,
+      "unsupported_cosmetic": 42
+    },
+    "uBlock filters": {
+      "downloaded_bytes": 1944205,
+      "lines": 26447,
+      "accepted_before_deduplication": 512,
+      "ignored_comments_or_exceptions": 4416,
+      "unsupported_network_pattern": 3761,
+      "unsupported_cosmetic": 17156,
+      "domain_rules_seen": 1114,
+      "unsupported_options": 602
+    },
+    "uBlock privacy": {
+      "downloaded_bytes": 141105,
+      "lines": 2227,
+      "accepted_before_deduplication": 102,
+      "ignored_comments_or_exceptions": 356,
+      "unsupported_network_pattern": 1312,
+      "domain_rules_seen": 184,
+      "unsupported_options": 82,
+      "unsupported_cosmetic": 375
+    },
+    "Peter Lowe": {
+      "downloaded_bytes": 95553,
+      "lines": 3584,
+      "accepted_before_deduplication": 3569,
+      "ignored_comments_or_exceptions": 15,
+      "hosts_rules_seen": 3569
+    }
+  },
+  "totals": {
+    "unique_rules": 97863,
+    "source_count": 5
+  },
+  "limitations": [
+    "Cosmetic hiding rules are not converted.",
+    "Exception rules are not converted.",
+    "Only domain-anchored network rules are converted.",
+    "Unsupported modifiers and advanced ABP syntax are reported, not guessed.",
+    "This is not full uBlock Origin filter-engine compatibility."
+  ]
+}

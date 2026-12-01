@@ -1,0 +1,101 @@
+plugins {
+    alias libs.plugins.android.application apply false
+    alias libs.plugins.android.library apply false
+    alias libs.plugins.kotlin.android apply false
+}
+
+// The hook goes in the hooks directory of the clone, which all its worktrees share; .git is a file in a linked
+// worktree, so ask git where that is. Not core.hooksPath, which can be shared with other repositories. Null unless
+// this is the top of a checkout, so that a copy of the project inside another repository leaves its hooks alone.
+def preCommitHook = null
+// The directory git runs hooks from, which is not the one above when core.hooksPath is set.
+def activeHooksDir = null
+try {
+    def gitPaths = providers.exec {
+        commandLine "git", "rev-parse", "--show-toplevel", "--git-common-dir", "--git-path", "hooks"
+        workingDir = rootDir
+        ignoreExitValue = true
+    }
+    if (gitPaths.result.get().exitValue == 0) {
+        def (topLevel, commonDir, hooksDir) = gitPaths.standardOutput.asText.get().readLines()
+        if (file(topLevel).canonicalFile == rootDir.canonicalFile) {
+            preCommitHook = file("${commonDir}/hooks/pre-commit")
+            activeHooksDir = file(hooksDir)
+        }
+    }
+} catch (Exception e) {
+    logger.info("Not installing the pre-commit hook: ${e.message}")
+}
+
+// Runs the check-format.py of the worktree being committed to, so that it checks that worktree's changes.
+def preCommitHookText = '''#!/bin/sh
+script="$(git rev-parse --show-toplevel)/tools/scripts/check-format.py"
+if [ ! -f "$script" ]; then
+    echo "pre-commit: $script not found, not checking the format" >&2
+    exit 0
+fi
+exec python3 "$script" --hook
+'''
+
+tasks.register("clean", Delete) {
+    def buildDir = rootProject.layout.buildDirectory.get().asFile
+    if (buildDir.exists()) {
+        buildDir.eachFile { file ->
+            // webdriver-tests can hold work on webdrivertests/patches that is not exported yet.
+            if (file.name != "cerbero" && file.name != "sysroot" && file.name != "webdriver-tests") {
+                delete file
+            }
+        }
+    }
+    if (preCommitHook != null)
+        delete preCommitHook
+}
+
+def installQATools = tasks.register("installQATools", Exec) {
+    def cacheFile = rootProject.layout.buildDirectory.file(".qaToolsInstalled").get().asFile
+    outputs.file(cacheFile)
+    commandLine "python3", "-m", "pip", "install", "--upgrade", "-r", file("tools/scripts/requirements.lock")
+    doLast {
+        cacheFile.createNewFile()
+    }
+}
+
+tasks.register("checkFormat", Exec) {
+    dependsOn installQATools
+    group = "Verification"
+    description = "Checks code format and names"
+    commandLine "python3", file("tools/scripts/check-format.py")
+}
+
+def installGitHook = tasks.register("installGitHook") {
+    enabled = preCommitHook != null
+    if (enabled) {
+        // Gradle runs the dependencies of a disabled task too, so only depend on it here.
+        dependsOn installQATools
+        // The text is an input, so that a hook written by an older version of this task is replaced.
+        inputs.property("text", preCommitHookText)
+        outputs.file(preCommitHook)
+    }
+    doLast {
+        preCommitHook.parentFile.mkdirs()
+        preCommitHook.text = preCommitHookText
+        preCommitHook.setExecutable(true)
+        if (activeHooksDir.canonicalFile != preCommitHook.parentFile.canonicalFile)
+            logger.warn("core.hooksPath is set to ${activeHooksDir}, so git will not run ${preCommitHook}, and " +
+                        "commits are not checked for format. Run tools/scripts/check-format.py --hook from your " +
+                        "own pre-commit hook to check them.")
+    }
+}
+
+allprojects {
+    tasks.configureEach { task ->
+        def lowerName = task.name.toLowerCase()
+        if ((task.group != "help") &&
+            !lowerName.contains("clean") &&
+            (lowerName != "wrapper") &&
+            (lowerName != "installqatools") &&
+            (lowerName != "installgithook")) {
+            task.dependsOn(installGitHook)
+        }
+    }
+}
