@@ -4,6 +4,8 @@
 
 A privacy-first Android web browser powered by [WPE WebKit](https://wpewebkit.org/) and a native Rust ad-blocking & tracker-shield engine.
 
+> **Built with AI**: This project was created entirely with AI assistance and zero coding knowledge.
+>
 > Based on [Igalia/wpe-android](https://github.com/Igalia/wpe-android).
 
 ---
