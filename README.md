@@ -1,5 +1,9 @@
 # Zero Browser
 
+<p align="left">
+  <img src="logo.svg" alt="Zero Browser Logo" width="96" height="96" />
+</p>
+
 [![License: LGPLv2.1](https://img.shields.io/badge/License-LGPLv2.1-blue.svg?style=flat)](LICENSE.md)
 
 A privacy-first Android web browser powered by [WPE WebKit](https://wpewebkit.org/) and a native Rust ad-blocking & tracker-shield engine.
@@ -123,4 +127,4 @@ The signed APK will be output to `dist/zero-browser-v<version>-arm64-v8a-release
 
 ## License
 
-This project is licensed under the **LGPLv2.1** — see [LICENSE.md](LICENSE.md) for details.
+This project is licensed under the **LGPLv2.1** — see [LICENSE.md](LICENSE.md) and [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for third-party attributions.
