@@ -68,6 +68,12 @@ class PrivacyScriptBuilderTest {
         assertTrue(script.contains("getTimezoneOffset"))
         assertTrue(script.contains("Intl.DateTimeFormat"))
         assertTrue(script.contains("'en-US'"))
+
+        // Battery, Network Information, SpeechSynthesis voices, Performance timer coarsening
+        assertTrue(script.contains("getBattery"))
+        assertTrue(script.contains("effectiveType"))
+        assertTrue(script.contains("getVoices"))
+        assertTrue(script.contains("Performance.prototype.now"))
     }
 
     @Test

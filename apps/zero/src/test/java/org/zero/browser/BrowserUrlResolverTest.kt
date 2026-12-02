@@ -33,8 +33,8 @@ class BrowserUrlResolverTest {
             BrowserUrlResolver.resolve("zero browser test", "google")
         )
         assertEquals(
-            "https://www.youtube.com/results?search_query=zero+browser",
-            BrowserUrlResolver.resolve("zero browser", "youtube")
+            "https://search.brave.com/search?q=zero+browser",
+            BrowserUrlResolver.resolve("zero browser", "brave")
         )
     }
 
@@ -79,6 +79,23 @@ class BrowserUrlResolverTest {
         assertEquals(
             "",
             BrowserUrlResolver.formatDisplayHost("  ")
+        )
+    }
+
+    @Test
+    fun formatDisplayHostMitigatesIdnHomographAndBidiSpoofing() {
+        // Cyrillic 'а' (U+0430) mixed with Latin 'pple.com' -> Punycode xn--...
+        val spoofed = "https://\u0430pple.com/login"
+        val displayed = BrowserUrlResolver.formatDisplayHost(spoofed)
+        org.junit.Assert.assertTrue(
+            "Expected Punycode xn-- prefix for homograph host, got: $displayed",
+            displayed.startsWith("xn--")
+        )
+
+        // Bidi override characters must be stripped
+        assertEquals(
+            "example.com",
+            BrowserUrlResolver.formatDisplayHost("https://\u202Eexample.com\u202C/path")
         )
     }
 

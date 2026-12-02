@@ -13,6 +13,7 @@ internal data class PrivacyProtectionPolicy(
     val webRtcMode: String = WebRtcPrivacyPolicy.MODE_BLOCK,
     val blockDnsPrefetchInDom: Boolean = true,
     val allowBackgroundAudio: Boolean = false,
+    val blockClickHijackOverlays: Boolean = false,
     val sessionSeed: Int = 0x5A17C931
 )
 
@@ -28,7 +29,8 @@ internal object PrivacyScriptBuilder {
             !needWebRtcMask &&
             !needWebRtcBlock &&
             !policy.blockDnsPrefetchInDom &&
-            !policy.allowBackgroundAudio
+            !policy.allowBackgroundAudio &&
+            !policy.blockClickHijackOverlays
         ) {
             return ""
         }
@@ -63,7 +65,9 @@ internal object PrivacyScriptBuilder {
             }
             if (policy.allowBackgroundAudio) {
                 append(buildBackgroundMediaVisibilitySection())
-            append(buildYouTubePlayerTouchGuardSection())
+            }
+            if (policy.blockClickHijackOverlays) {
+                append(buildClickHijackGuardSection())
             }
             if (needWebRtcBlock) {
                 append(buildWebRtcStrictBlockSection())
@@ -72,6 +76,7 @@ internal object PrivacyScriptBuilder {
             }
             if (policy.fingerprintingReductionEnabled) {
                 append(buildIdentityAndScreenSection(policy))
+                append(buildExtraFingerprintingSection())
                 append(buildCanvasAndOffscreenSection())
                 append(buildWebGlSection())
                 append(buildAudioSection())
@@ -103,69 +108,62 @@ internal object PrivacyScriptBuilder {
   } catch (_) {}
 """
 
-    private fun buildYouTubePlayerTouchGuardSection(): String = """
+    private fun buildClickHijackGuardSection(): String = """
   try {
-    const host = (location && location.hostname ? location.hostname : '').toLowerCase();
-    const isYouTube = host === 'youtube.com' || host.endsWith('.youtube.com') ||
-      host === 'youtu.be' || host === 'youtube-nocookie.com' || host.endsWith('.youtube-nocookie.com');
-    const isShorts = location && typeof location.pathname === 'string' &&
-      location.pathname.indexOf('/shorts') === 0;
-    if (isYouTube && !isShorts && window.HTMLMediaElement && HTMLMediaElement.prototype) {
-      let lastSurfaceTapAt = 0;
-      const resolveElement = (node) => (node && node.nodeType === 3 ? node.parentElement : node);
-      const isControlTarget = (rawNode) => {
-        const el = resolveElement(rawNode);
-        if (!el || !el.closest) return false;
-        return Boolean(el.closest(
-          'button, [role="button"], a[href], input, select, [role="slider"], ' +
-          '.ytp-play-button, .ytp-large-play-button, .ytp-progress-bar, ' +
-          '.ytp-progress-bar-container, .ytp-scrubber-container, ' +
-          '.ytp-chrome-bottom, .ytp-chrome-top, .player-control-play-pause-icon, ' +
-          '.icon-button, .player-controls-bottom, .player-controls-top'
-        ));
-      };
-      const isPlayerSurfaceTarget = (rawNode) => {
-        const el = resolveElement(rawNode);
-        if (!el || !el.closest) return false;
-        if (el.tagName === 'VIDEO') return true;
-        return Boolean(el.closest(
-          '#movie_player, .html5-video-player, ytm-player, #player-container-id, #player'
-        ));
-      };
-      const onControlStart = (e) => {
-        if (isControlTarget(e && e.target)) {
-          lastSurfaceTapAt = 0;
+    const isTransparentOverlay = (el) => {
+      if (!el || el === document.documentElement || el === document.body) return false;
+      const tag = (el.tagName || '').toUpperCase();
+      if (tag === 'VIDEO' || tag === 'AUDIO' || tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') {
+        return false;
+      }
+      const style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (!style) return false;
+      if (style.position !== 'fixed' && style.position !== 'absolute') return false;
+      const rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!rect) return false;
+      const vw = window.innerWidth || 0;
+      const vh = window.innerHeight || 0;
+      if (vw <= 0 || vh <= 0) return false;
+      const coversViewport = rect.width >= vw * 0.6 && rect.height >= vh * 0.6;
+      if (!coversViewport) return false;
+      const opacity = parseFloat(style.opacity || '1');
+      if (opacity <= 0.05) return true;
+      const z = parseInt(style.zIndex || '0', 10);
+      const bg = (style.backgroundColor || '').replace(/\s+/g, '').toLowerCase();
+      const isTransparentBg = bg === '' || bg === 'transparent' || bg === 'rgba(0,0,0,0)';
+      const hasMediaOrText = Boolean(
+        (el.textContent && el.textContent.trim().length > 0) ||
+        (el.querySelector && el.querySelector('video,audio,img,svg,canvas,input,button'))
+      );
+      return !Number.isNaN(z) && z >= 100 && isTransparentBg && !hasMediaOrText;
+    };
+
+    const guardClick = (e) => {
+      if (!e || !e.isTrusted) return;
+      const target = e.target && e.target.nodeType === 3 ? e.target.parentElement : e.target;
+      if (isTransparentOverlay(target)) {
+        try { target.style.setProperty('pointer-events', 'none', 'important'); } catch (_) {}
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.stopImmediatePropagation) e.stopImmediatePropagation();
+      }
+    };
+    document.addEventListener('pointerdown', guardClick, true);
+    document.addEventListener('click', guardClick, true);
+
+    if (typeof window.open === 'function') {
+      const nativeOpen = window.open;
+      let lastOpenAt = 0;
+      window.open = function(url, target, features) {
+        const now = Date.now();
+        const active = navigator.userActivation ? navigator.userActivation.isActive : true;
+        const targetStr = String(url || '').trim().toLowerCase();
+        if (!active || document.hidden || (now - lastOpenAt < 800) ||
+            targetStr === '' || targetStr === 'about:blank' || targetStr.startsWith('javascript:')) {
+          return null;
         }
-      };
-      const recordTap = (e) => {
-        const target = e && e.target;
-        if (isControlTarget(target)) {
-          lastSurfaceTapAt = 0;
-          return;
-        }
-        if (isPlayerSurfaceTarget(target)) {
-          lastSurfaceTapAt = (window.performance ? performance.now() : Date.now());
-        }
-      };
-      document.addEventListener('touchstart', onControlStart, true);
-      document.addEventListener('pointerdown', onControlStart, true);
-      document.addEventListener('touchend', recordTap, true);
-      document.addEventListener('pointerup', recordTap, true);
-      document.addEventListener('click', recordTap, true);
-      const nowMs = () => (window.performance ? performance.now() : Date.now());
-      const origPause = HTMLMediaElement.prototype.pause;
-      const origPlay = HTMLMediaElement.prototype.play;
-      HTMLMediaElement.prototype.pause = function(...args) {
-        if (lastSurfaceTapAt && (nowMs() - lastSurfaceTapAt) < 450 && this.currentTime > 0 && !this.ended) {
-          return;
-        }
-        return origPause.apply(this, args);
-      };
-      HTMLMediaElement.prototype.play = function(...args) {
-        if (lastSurfaceTapAt && (nowMs() - lastSurfaceTapAt) < 450 && this.currentTime > 0 && !this.ended) {
-          return Promise.resolve();
-        }
-        return origPlay.apply(this, args);
+        lastOpenAt = now;
+        return nativeOpen.apply(window, arguments);
       };
     }
   } catch (_) {}
@@ -415,6 +413,44 @@ internal object PrivacyScriptBuilder {
   } catch (_) {}
 """
 
+    private fun buildExtraFingerprintingSection(): String = """
+  try {
+    if (window.Navigator && Navigator.prototype) {
+      if ('getBattery' in Navigator.prototype) {
+        const fakeBattery = Object.freeze({
+          charging: true,
+          chargingTime: 0,
+          dischargingTime: Infinity,
+          level: 1.0,
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        });
+        Navigator.prototype.getBattery = () => Promise.resolve(fakeBattery);
+      }
+      if ('connection' in Navigator.prototype) {
+        const fakeConn = Object.freeze({
+          effectiveType: '4g',
+          rtt: 50,
+          downlink: 10,
+          saveData: false,
+          addEventListener: () => {},
+          removeEventListener: () => {}
+        });
+        defineGetter(Navigator.prototype, 'connection', () => fakeConn);
+      }
+    }
+    if (window.speechSynthesis && typeof window.speechSynthesis.getVoices === 'function') {
+      window.speechSynthesis.getVoices = () => [];
+    }
+    if (window.Performance && Performance.prototype && typeof Performance.prototype.now === 'function') {
+      const nativePerfNow = Performance.prototype.now;
+      Performance.prototype.now = function() {
+        return Math.round(nativePerfNow.call(this) * 10) / 10;
+      };
+    }
+  } catch (_) {}
+"""
+
     private fun buildCanvasAndOffscreenSection(): String = """
   try {
     const canvasSalts = new WeakMap();
@@ -589,9 +625,10 @@ internal object PrivacyScriptBuilder {
       const offlineBuffers = new WeakMap();
       const nativeGetChannelData = AudioBuffer.prototype.getChannelData;
       const nativeCopyFromChannel = AudioBuffer.prototype.copyFromChannel;
+      const audioSalt = (ZERO_SEED ^ ((Math.random() * 0x7fffffff) | 0)) | 0;
       const perturbAudio = arr => {
         if (!arr || !arr.length) return;
-        let seed = ZERO_SEED | 0;
+        let seed = audioSalt;
         for (let i = 0; i < Math.min(arr.length, 64); i += 7) {
           seed = (Math.imul(seed, 1664525) + 1013904223) | 0;
           arr[i] += (seed & 1) ? 1e-7 : -1e-7;

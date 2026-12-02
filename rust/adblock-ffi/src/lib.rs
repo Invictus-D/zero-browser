@@ -350,6 +350,56 @@ pub unsafe extern "C" fn zero_adblock_engine_check_request_fast(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn zero_adblock_engine_check_request_v2(
+    engine: *const ZeroAdblockEngine,
+    url: *const c_char,
+    source_url: *const c_char,
+    request_type: *const c_char,
+    http_method: *const c_char,
+    aggressive: bool,
+) -> ZeroAdblockFastResult {
+    let empty = ZeroAdblockFastResult {
+        matched: false,
+        rewritten_url: std::ptr::null_mut(),
+    };
+    if engine.is_null() {
+        return empty;
+    }
+    let (Some(url_str), Some(source_str), Some(type_str)) = (
+        cstr_to_str(url),
+        cstr_to_str(source_url),
+        cstr_to_str(request_type),
+    ) else {
+        return empty;
+    };
+    let method_str = cstr_to_str(http_method)
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or("get");
+
+    let result = catch_unwind(AssertUnwindSafe(|| -> ZeroAdblockFastResult {
+        let engine_ref = unsafe { &(*engine).engine };
+        let Ok(req) = Request::new(url_str, source_str, type_str, method_str) else {
+            return empty;
+        };
+        let blocker = engine_ref.check_network_request(&req);
+        let mut matched = blocker.should_block();
+        if matched && !aggressive && !blocker.important && !req.is_third_party {
+            matched = false;
+        }
+        let rewritten_url = blocker
+            .rewritten_url
+            .map(string_to_c_char)
+            .unwrap_or(std::ptr::null_mut());
+        ZeroAdblockFastResult {
+            matched,
+            rewritten_url,
+        }
+    }));
+
+    result.unwrap_or(empty)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn zero_adblock_free_fast_result(result: ZeroAdblockFastResult) {
     if !result.rewritten_url.is_null() {
         unsafe { zero_adblock_free_string(result.rewritten_url) };
@@ -682,5 +732,108 @@ mod tests {
         let js = page_runtime::build_page_script(&restored, "https://example.com/", true, true, true);
         assert!(js.contains("abortOnPropertyRead"));
         assert!(js.contains("zeroAdblock"));
+    }
+
+    #[test]
+    fn standard_vs_aggressive_and_websocket_filtering() {
+        let rules = [
+            "||example.com/ads.js$script",
+            "||tracker.example^$websocket",
+            "||example.com/important-ad.js$script,important",
+        ]
+        .join("\n");
+        let engine_ptr = unsafe {
+            zero_adblock_engine_create(CString::new(rules).unwrap().as_ptr())
+        };
+        assert!(!engine_ptr.is_null());
+
+        let first_party_url = CString::new("https://example.com/ads.js").unwrap();
+        let source_url = CString::new("https://example.com/index.html").unwrap();
+        let script_type = CString::new("script").unwrap();
+        let get_method = CString::new("GET").unwrap();
+
+        // Standard mode: first-party non-important rule is not blocked
+        let std_res = unsafe {
+            zero_adblock_engine_check_request_v2(
+                engine_ptr,
+                first_party_url.as_ptr(),
+                source_url.as_ptr(),
+                script_type.as_ptr(),
+                get_method.as_ptr(),
+                false,
+            )
+        };
+        assert!(!std_res.matched);
+        unsafe { zero_adblock_free_fast_result(std_res) };
+
+        // Aggressive mode: first-party rule is blocked
+        let agg_res = unsafe {
+            zero_adblock_engine_check_request_v2(
+                engine_ptr,
+                first_party_url.as_ptr(),
+                source_url.as_ptr(),
+                script_type.as_ptr(),
+                get_method.as_ptr(),
+                true,
+            )
+        };
+        assert!(agg_res.matched);
+        unsafe { zero_adblock_free_fast_result(agg_res) };
+
+        // Important rule is blocked even in Standard mode
+        let imp_url = CString::new("https://example.com/important-ad.js").unwrap();
+        let imp_res = unsafe {
+            zero_adblock_engine_check_request_v2(
+                engine_ptr,
+                imp_url.as_ptr(),
+                source_url.as_ptr(),
+                script_type.as_ptr(),
+                get_method.as_ptr(),
+                false,
+            )
+        };
+        assert!(imp_res.matched);
+        unsafe { zero_adblock_free_fast_result(imp_res) };
+
+        // WebSocket filtering
+        let ws_url = CString::new("wss://tracker.example/socket").unwrap();
+        let ws_type = CString::new("websocket").unwrap();
+        let ws_res = unsafe {
+            zero_adblock_engine_check_request_v2(
+                engine_ptr,
+                ws_url.as_ptr(),
+                source_url.as_ptr(),
+                ws_type.as_ptr(),
+                get_method.as_ptr(),
+                false,
+            )
+        };
+        assert!(ws_res.matched);
+        unsafe { zero_adblock_free_fast_result(ws_res) };
+
+        // Public-suffix-aware third-party check: ads.evil.co.uk on bank.co.uk must still be blocked in Standard mode
+        let psl_rules = "||ads.evil.co.uk^$script";
+        let psl_engine = unsafe {
+            zero_adblock_engine_create(CString::new(psl_rules).unwrap().as_ptr())
+        };
+        assert!(!psl_engine.is_null());
+        let psl_url = CString::new("https://ads.evil.co.uk/track.js").unwrap();
+        let psl_source = CString::new("https://bank.co.uk/").unwrap();
+        let psl_res = unsafe {
+            zero_adblock_engine_check_request_v2(
+                psl_engine,
+                psl_url.as_ptr(),
+                psl_source.as_ptr(),
+                script_type.as_ptr(),
+                get_method.as_ptr(),
+                false,
+            )
+        };
+        assert!(psl_res.matched);
+        unsafe {
+            zero_adblock_free_fast_result(psl_res);
+            zero_adblock_engine_destroy(psl_engine);
+            zero_adblock_engine_destroy(engine_ptr);
+        };
     }
 }

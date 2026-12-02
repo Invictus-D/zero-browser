@@ -87,6 +87,38 @@
 /popup_ad$script,popup
 ||ads-twitter.com^$important
 ||static.ads-twitter.com^$script,redirect=noopjs
+||mc.webvisor.org^$important
+||top-fwz10.mail.ru^$important
+||counter.yadro.ru^$important
+||top100.rambler.ru^$important
+||hotlog.ru^$important
+||liveinternet.ru/click$important
+||openstat.net^$important
+||tns-counter.ru^$important
+||adfox.ru^$important
+||begun.ru^$important
+||direct.yandex.ru^$important
+||yastatic.net/partner-code$important
+||ads.yahoo.com^$important
+||analytics.yahoo.com^$important
+||log.pinterest.com^$important
+||ct.pinterest.com^$important
+||snap.licdn.com^$important
+||px.ads.linkedin.com^$important
+||tr.snapchat.com^$important
+||sc-static.net/scevent.min.js$script,redirect=noopjs
+||fundingchoicesmessages.google.com^$important
+||imasdk.googleapis.com^$script,redirect=noopjs
+/ads.js$script,redirect=noopjs
+/showads.js$script,redirect=noopjs
+/pagead/$script,image,subdocument
+/reklama/$script,image,subdocument
+/teaser/$script,image,subdocument
+/banners/$image,subdocument
+/adview$image,xmlhttprequest
+/adclick$script,image,subdocument
+/advertisement/$script,image,subdocument
+/advert/$script,image,subdocument
 
 ! --- YouTube Cosmetic Ad Hiding (Playback-safe) ---
 youtube.com,m.youtube.com##ytd-ad-slot-renderer, ytd-banner-promo-renderer, ytd-in-feed-ad-layout-renderer, #player-ads, .ytp-ad-module, .ytp-ad-overlay-container, ytm-promoted-sparkles-web-renderer, ytm-companion-ad-renderer
@@ -148,5 +180,18 @@ youtube.com,m.youtube.com##ytd-ad-slot-renderer, ytd-banner-promo-renderer, ytd-
 ##iframe[src*="doubleclick"]
 ##iframe[src*="googlesyndication"]
 ##.sponsored-ad
+##.adsbox
+##.pub_300x250
+##.pub_300x250m
+##.pub_728x90
+##.text-ad
+##.textAd
+##.text_ad
+##.text_ads
+##.ad-text
+##.ad_banner
+###ad_box
+###ad-banner
+###ads
 ##[data-ad-slot]
 ##[data-google-query-id]

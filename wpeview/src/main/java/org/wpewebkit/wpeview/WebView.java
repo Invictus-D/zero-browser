@@ -681,9 +681,15 @@ public class WebView extends FrameLayout {
 
     public void setAdblockPolicy(boolean adblockEnabled, boolean scriptBlockEnabled, boolean cosmeticEnabled,
                                  boolean cookieBlockEnabled) {
+        setAdblockPolicy(adblockEnabled, scriptBlockEnabled, cosmeticEnabled, cookieBlockEnabled, false);
+    }
+
+    public void setAdblockPolicy(boolean adblockEnabled, boolean scriptBlockEnabled, boolean cosmeticEnabled,
+                                 boolean cookieBlockEnabled, boolean aggressiveAdblock) {
         WebKitWebView internal = getInternalWebKitWebView();
         if (internal != null)
-            internal.setAdblockPolicy(adblockEnabled, scriptBlockEnabled, cosmeticEnabled, cookieBlockEnabled);
+            internal.setAdblockPolicy(adblockEnabled, scriptBlockEnabled, cosmeticEnabled,
+                                      cookieBlockEnabled, aggressiveAdblock);
     }
 
     public void setAdblockBlockedListener(@Nullable WebKitWebView.AdblockBlockedListener listener) {

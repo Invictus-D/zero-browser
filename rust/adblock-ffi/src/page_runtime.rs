@@ -51,7 +51,7 @@ pub fn build_page_script(
     page_url: &str,
     enable_scriptlets: bool,
     enable_cosmetics: bool,
-    _enable_script_block: bool,
+    enable_script_block: bool,
 ) -> String {
     let res = engine.url_cosmetic_resources(page_url);
     let mut out = String::new();
@@ -60,6 +60,36 @@ pub fn build_page_script(
         out.push_str("(function(){\n");
         out.push_str(&res.injected_script);
         out.push_str("\n})();\n");
+    }
+
+    if enable_script_block {
+        out.push_str(
+            r#"(() => {
+  if (window.__zeroSwGuardInstalled) return;
+  window.__zeroSwGuardInstalled = true;
+  const handler = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.zeroAdblock;
+  if (handler && window.navigator && navigator.serviceWorker && typeof navigator.serviceWorker.register === 'function') {
+    const nativeRegister = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+    navigator.serviceWorker.register = function(scriptURL, options) {
+      let absUrl = '';
+      try { absUrl = new URL(String(scriptURL), location.href).href; } catch (_) { absUrl = String(scriptURL || ''); }
+      if (!absUrl || (!absUrl.startsWith('http://') && !absUrl.startsWith('https://'))) {
+        return nativeRegister(scriptURL, options);
+      }
+      return handler.postMessage('R:script\n' + location.href + '\n' + absUrl).then((raw) => {
+        try {
+          const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+          if (parsed && parsed.matched) {
+            return Promise.reject(new DOMException('ServiceWorker blocked by Zero Adblock', 'SecurityError'));
+          }
+        } catch (_) {}
+        return nativeRegister(scriptURL, options);
+      }, () => nativeRegister(scriptURL, options));
+    };
+  }
+})();
+"#,
+        );
     }
 
     if enable_cosmetics {

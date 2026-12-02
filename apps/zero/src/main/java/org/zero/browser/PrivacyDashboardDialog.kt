@@ -101,9 +101,19 @@ internal object PrivacyDashboardDialog {
         onRefreshThirdPartySummary: (((String) -> Unit) -> Unit)? = null
     ) {
         val palette = resolvePalette(context)
+        val night = (context.resources.configuration.uiMode and
+            android.content.res.Configuration.UI_MODE_NIGHT_MASK) ==
+            android.content.res.Configuration.UI_MODE_NIGHT_YES
         val numberFormat = NumberFormat.getIntegerInstance(Locale.US)
-        val dialog = Dialog(context, android.R.style.Theme_Material_Light_NoActionBar)
-        dialog.window?.let { WindowCompat.setDecorFitsSystemWindows(it, false) }
+        val dialog = Dialog(context)
+        dialog.window?.let { win ->
+            WindowCompat.setDecorFitsSystemWindows(win, false)
+            win.setBackgroundDrawableResource(android.R.color.transparent)
+            androidx.core.view.WindowInsetsControllerCompat(win, win.decorView).apply {
+                isAppearanceLightStatusBars = !night
+                isAppearanceLightNavigationBars = !night
+            }
+        }
         dialog.setOnKeyListener { _, keyCode, event ->
             if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
                 dialog.dismiss()
@@ -183,7 +193,6 @@ internal object PrivacyDashboardDialog {
                 )
             ).apply {
                 cornerRadius = 24.dp(context).toFloat()
-                setStroke(1.dp(context), blendColors(palette.primary, palette.outline, 0.7f))
             }
             setPadding(20.dp(context), 20.dp(context), 20.dp(context), 18.dp(context))
         }
@@ -287,7 +296,6 @@ internal object PrivacyDashboardDialog {
                     )
                 ).apply {
                     cornerRadius = 18.dp(context).toFloat()
-                    setStroke(1.dp(context), blendColors(accentColor, palette.outline, 0.72f))
                 }
                 setPadding(15.dp(context), 14.dp(context), 15.dp(context), 14.dp(context))
             }
@@ -364,7 +372,6 @@ internal object PrivacyDashboardDialog {
             background = GradientDrawable().apply {
                 setColor(palette.cardSurface)
                 cornerRadius = 20.dp(context).toFloat()
-                setStroke(1.dp(context), palette.outline)
             }
             setPadding(18.dp(context), 16.dp(context), 18.dp(context), 16.dp(context))
         }
@@ -411,7 +418,6 @@ internal object PrivacyDashboardDialog {
             background = GradientDrawable().apply {
                 setColor(palette.cardSurface)
                 cornerRadius = 20.dp(context).toFloat()
-                setStroke(1.dp(context), palette.outline)
             }
             setPadding(18.dp(context), 16.dp(context), 18.dp(context), 16.dp(context))
         }
@@ -577,7 +583,7 @@ internal object PrivacyDashboardDialog {
         }
 
         resetBtn.setOnClickListener {
-            android.app.AlertDialog.Builder(context)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(context)
                 .setTitle("Reset protection stats?")
                 .setMessage("Clear all recorded blocked ad, tracker, cookie, and HTTPS upgrade counts?")
                 .setNegativeButton("Cancel", null)

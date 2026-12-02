@@ -19,7 +19,8 @@ struct WebKitWebViewBridge;
 
 void setWebProcessExtensionsDirectory(const std::string& directory);
 void updateExtensionPagePolicy(WebKitWebContext* context, guint64 pageId, bool sendGpc, bool sendDnt,
-    bool stripReferrer, bool adblockEnabled, bool scriptBlockEnabled, bool cookieBlockEnabled);
+    bool stripReferrer, bool adblockEnabled, bool scriptBlockEnabled, bool cookieBlockEnabled,
+    bool aggressiveAdblock = false);
 void notifyAllContextsAdblockEngine(const std::string& datCachePath, const std::string& rawPathsJson);
 void registerExtensionWebViewBridge(guint64 pageId, WebKitWebViewBridge* bridge);
 void unregisterExtensionWebViewBridge(guint64 pageId, const WebKitWebViewBridge* bridge);

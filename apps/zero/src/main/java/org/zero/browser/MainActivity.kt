@@ -35,12 +35,73 @@ import org.wpewebkit.wpeview.WebViewClient
 
 class MainActivity : AppCompatActivity() {
 
+    private var currentThemeContext: android.content.Context? = null
+
+    private fun themedContext(): android.content.Context = currentThemeContext ?: this
+
+    private fun resolveNightMode(key: String?): Int = when (key) {
+        "light" -> AppCompatDelegate.MODE_NIGHT_NO
+        "dark" -> AppCompatDelegate.MODE_NIGHT_YES
+        else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+    }
+
+    private fun isDarkModeActive(themeKey: String? = null): Boolean {
+        val key = themeKey ?: getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getString("theme_mode", "system")
+        return when (key) {
+            "light" -> false
+            "dark" -> true
+            else -> (applicationContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
+                Configuration.UI_MODE_NIGHT_YES
+        }
+    }
+
+    private fun refreshThemeContext(themeKey: String? = null) {
+        val dark = isDarkModeActive(themeKey)
+        val nightBits = if (dark) Configuration.UI_MODE_NIGHT_YES else Configuration.UI_MODE_NIGHT_NO
+        val config = Configuration(resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightBits
+        }
+        val themed = android.view.ContextThemeWrapper(this, R.style.ZeroBrowserTheme).apply {
+            applyOverrideConfiguration(config)
+        }
+        currentThemeContext = com.google.android.material.color.DynamicColors.wrapContextIfAvailable(themed)
+    }
+
     private fun themedColor(attribute: Int, fallbackRes: Int): Int {
+        val ctx = themedContext()
         return com.google.android.material.color.MaterialColors.getColor(
-            this,
+            ctx,
             attribute,
-            resources.getColor(fallbackRes, theme)
+            ctx.resources.getColor(fallbackRes, ctx.theme)
         )
+    }
+
+    private fun createTransparentIconButton(
+        iconRes: Int,
+        tint: Int,
+        contentDescriptionText: String,
+        onClick: (View) -> Unit
+    ): ImageButton {
+        val outValue = android.util.TypedValue()
+        val hasRipple = themedContext().theme.resolveAttribute(
+            android.R.attr.selectableItemBackgroundBorderless,
+            outValue,
+            true
+        )
+        return ImageButton(this).apply {
+            setImageResource(iconRes)
+            imageTintList = android.content.res.ColorStateList.valueOf(tint)
+            scaleType = ImageView.ScaleType.CENTER
+            if (hasRipple) {
+                setBackgroundResource(outValue.resourceId)
+            } else {
+                background = null
+            }
+            contentDescription = contentDescriptionText
+            setPadding(0, 0, 0, 0)
+            setOnClickListener { onClick(it) }
+        }
     }
 
     private data class DownloadItem(
@@ -96,13 +157,13 @@ class MainActivity : AppCompatActivity() {
     private var pendingWebsitePermissionRequest:
         org.wpewebkit.wpeview.WPEPermissionRequest? = null
     private var pendingWebsitePermissionView: WebView? = null
-    private var pendingWebsitePermissionDialog: android.app.AlertDialog? = null
+    private var pendingWebsitePermissionDialog: androidx.appcompat.app.AlertDialog? = null
     private var locationPermissionInFlight = false
 
     private var pendingNotificationPermissionRequest:
         org.wpewebkit.wpeview.WPEPermissionRequest? = null
     private var pendingNotificationPermissionView: WebView? = null
-    private var pendingNotificationPermissionDialog: android.app.AlertDialog? = null
+    private var pendingNotificationPermissionDialog: androidx.appcompat.app.AlertDialog? = null
     private var notificationPermissionInFlight = false
     private var launchedLocationPermissionRequest: org.wpewebkit.wpeview.WPEPermissionRequest? = null
     private var launchedLocationPermissionView: WebView? = null
@@ -111,10 +172,19 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingMediaPermissionRequest: org.wpewebkit.wpeview.WPEPermissionRequest? = null
     private var pendingMediaPermissionView: WebView? = null
-    private var pendingMediaPermissionDialog: android.app.AlertDialog? = null
+    private var pendingMediaPermissionDialog: androidx.appcompat.app.AlertDialog? = null
     private var mediaPermissionInFlight = false
     private var launchedMediaPermissionRequest: org.wpewebkit.wpeview.WPEPermissionRequest? = null
     private var launchedMediaPermissionView: WebView? = null
+
+    private val pendingHttpAuthDialogs =
+        mutableMapOf<WebViewClient.HttpAuthHandler, androidx.appcompat.app.AlertDialog>()
+    private var activeSslErrorDialog: androidx.appcompat.app.AlertDialog? = null
+    private val jsDialogCountsByTab = mutableMapOf<WebView, Int>()
+    private val jsDialogSuppressedTabs = mutableSetOf<WebView>()
+    private val safeBrowsingBypassedHosts = mutableSetOf<String>()
+    private val privacySessionSeed: Int =
+        (java.security.SecureRandom().nextInt() and 0x7fffffff).let { if (it == 0) 0x5A17C931 else it }
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -337,6 +407,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun cancelPendingRequestsForTab(view: WebView) {
+        jsDialogCountsByTab.remove(view)
+        jsDialogSuppressedTabs.remove(view)
         if (pendingFileChooserView === view) {
             val callback = pendingFileChooserCallback
             pendingFileChooserCallback = null
@@ -412,8 +484,12 @@ class MainActivity : AppCompatActivity() {
     }
     private val popupTabs = mutableSetOf<WebView>()
     private lateinit var pageContainer: FrameLayout
+    private lateinit var contentFrame: FrameLayout
+    private var toolbarCompact = false
+    private var bottomNavRevealed = false
     private lateinit var addressBar: EditText
     private lateinit var addressBarContainer: LinearLayout
+    private lateinit var urlCenterContainer: LinearLayout
     private lateinit var securityIndicator: ImageView
     private lateinit var pageProgress: android.widget.ProgressBar
     private var lastLoadingUiPageVisible: Boolean? = null
@@ -424,11 +500,12 @@ class MainActivity : AppCompatActivity() {
     private var homeSearchInput: EditText? = null
     private var topToolbarTargetVisible: Boolean = false
     private lateinit var navigationBar: BottomNavigationView
-    private val navHomeId = 1001
-    private val navBookmarkAddId = 1002
-    private val navNewTabId = 1003
+    private val navHistoryId = 1001
+    private val navNewTabId = 1002
+    private val navHomeId = 1003
     private val navTabsId = 1004
     private val navMenuId = 1005
+    private lateinit var pageMenuButton: TextView
     private lateinit var reloadButton: ImageButton
 
     private val tabs = mutableListOf<WebView>()
@@ -437,10 +514,35 @@ class MainActivity : AppCompatActivity() {
     private val terminatedTabs = mutableSetOf<WebView>()
     private val lastProcessReloadAtMs = java.util.WeakHashMap<WebView, Long>()
     private val userStoppedTabs = mutableSetOf<WebView>()
+    private val redirectChainState = java.util.WeakHashMap<WebView, Triple<Long, Int, String>>()
     private val privateTabs = mutableSetOf<WebView>()
     private val httpsFirstUpgrades = java.util.WeakHashMap<WebView, HttpsFirstUpgrade>()
     private val tabScrollPositions = java.util.WeakHashMap<WebView, Triple<String, Double, Double>>()
     private val tabIds = java.util.WeakHashMap<WebView, String>()
+    private val offlineErrorByTab = java.util.WeakHashMap<WebView, Pair<String, Int>>()
+    private var offlineErrorOverlay: LinearLayout? = null
+    private var offlineIconView: ImageView? = null
+    private var offlineTitleView: TextView? = null
+    private var offlineSubtitleView: TextView? = null
+    private var offlineCodeView: TextView? = null
+    private var offlineRetryButton: com.google.android.material.button.MaterialButton? = null
+    private var networkCallbackRegistered = false
+    private val connectivityNetworkCallback = object : android.net.ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: android.net.Network) {
+            retryActiveOfflineTabIfOnline()
+        }
+
+        override fun onCapabilitiesChanged(
+            network: android.net.Network,
+            capabilities: android.net.NetworkCapabilities
+        ) {
+            if (capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                capabilities.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+            ) {
+                retryActiveOfflineTabIfOnline()
+            }
+        }
+    }
     private val previewIoExecutor = java.util.concurrent.Executors.newSingleThreadExecutor()
     private val tabPreviewCache = object : android.util.LruCache<String, android.graphics.Bitmap>(
         ((Runtime.getRuntime().maxMemory() / 1024L).toInt() / 8).coerceIn(4 * 1024, 16 * 1024)
@@ -457,18 +559,49 @@ class MainActivity : AppCompatActivity() {
     private var addressSubmissionInProgress = false
     private var settingsDialogOpen = false
     private var activeSettingsDialog: android.app.Dialog? = null
+    private var activePrivacySettingsDialog: android.app.Dialog? = null
+    private var activeAboutDialog: android.app.Dialog? = null
     private var clearSessionOnExit = false
+    private var isAppLocked = false
+    private var isBiometricPromptShowing = false
+    private var lastBackgroundedAtMs = 0L
+    private var powerSaveReceiverRegistered = false
+    private val powerSaveReceiver = object : android.content.BroadcastReceiver() {
+        override fun onReceive(context: android.content.Context?, intent: android.content.Intent?) {
+            if (intent?.action == android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED &&
+                !isFinishing && !isDestroyed
+            ) {
+                configurePreferred120HzDisplayMode()
+            }
+        }
+    }
+
+    private fun isPowerSaveMode(): Boolean {
+        val pm = getSystemService(android.os.PowerManager::class.java) ?: return false
+        return pm.isPowerSaveMode
+    }
+
+    private fun isLowRamOrSmallHeapDevice(): Boolean {
+        val am = getSystemService(android.app.ActivityManager::class.java) ?: return false
+        return am.isLowRamDevice || am.memoryClass <= 128
+    }
+
+    private fun maxTabsForDevice(): Int {
+        val am = getSystemService(android.app.ActivityManager::class.java) ?: return 50
+        return when {
+            am.isLowRamDevice || am.memoryClass <= 128 -> 20
+            am.memoryClass <= 256 -> 35
+            else -> 50
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         val savedTheme = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
             .getString("theme_mode", "system")
-        AppCompatDelegate.setDefaultNightMode(
-            when (savedTheme) {
-                "light" -> AppCompatDelegate.MODE_NIGHT_NO
-                "dark" -> AppCompatDelegate.MODE_NIGHT_YES
-                else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-            }
-        )
+        isAppLocked = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getBoolean("app_lock_enabled", false)
+        AppCompatDelegate.setDefaultNightMode(resolveNightMode(savedTheme))
+        refreshThemeContext(savedTheme)
         super.onCreate(savedInstanceState)
         onBackPressedDispatcher.addCallback(
             this,
@@ -486,16 +619,82 @@ class MainActivity : AppCompatActivity() {
             java.io.File(appFilesDir, "adblock").listFiles()
                 ?.filter { it.isDirectory && it.name.startsWith("filter-") }
                 ?.forEach { it.deleteRecursively() }
+            SafeBrowsingPolicy.updateDynamicThreatHosts(FilterListUpdater.loadThreatHosts(this@MainActivity))
         }
         loadDownloadHistory()
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
         configurePreferred120HzDisplayMode()
+        runCatching {
+            val filter = android.content.IntentFilter(android.os.PowerManager.ACTION_POWER_SAVE_MODE_CHANGED)
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+                registerReceiver(powerSaveReceiver, filter, RECEIVER_NOT_EXPORTED)
+            } else {
+                registerReceiver(powerSaveReceiver, filter)
+            }
+            powerSaveReceiverRegistered = true
+        }
 
         val app = application as ZeroBrowserApplication
 
+        var scrollTouchStartX = 0f
+        var scrollTouchStartY = 0f
+        var scrollTrackingActive = false
         val root = object : LinearLayout(this) {
             override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+                if (isBottomAddressBar() && ::browser.isInitialized &&
+                    !addressBar.hasFocus() && fullscreenView == null
+                ) {
+                    when (event.actionMasked) {
+                        android.view.MotionEvent.ACTION_DOWN -> {
+                            val inToolbar = ::toolbar.isInitialized && toolbar.visibility == View.VISIBLE &&
+                                event.rawY >= toolbar.top
+                            scrollTrackingActive = !inToolbar
+                            scrollTouchStartX = event.rawX
+                            scrollTouchStartY = event.rawY
+                        }
+                        android.view.MotionEvent.ACTION_MOVE -> {
+                            if (scrollTrackingActive) {
+                                val dx = event.rawX - scrollTouchStartX
+                                val dy = event.rawY - scrollTouchStartY
+                                val threshold = 20.dp.toFloat()
+                                if (kotlin.math.abs(dy) > threshold && kotlin.math.abs(dy) > kotlin.math.abs(dx) * 1.2f) {
+                                    if (browser in homeTabs) {
+                                        if (dy < -threshold && !bottomNavRevealed) {
+                                            bottomNavRevealed = true
+                                            syncBottomChromeStyle(animate = true)
+                                        } else if (dy > threshold && bottomNavRevealed) {
+                                            bottomNavRevealed = false
+                                            syncBottomChromeStyle(animate = true)
+                                        }
+                                    } else {
+                                        if (dy < -threshold) {
+                                            if (bottomNavRevealed) bottomNavRevealed = false
+                                            if (!toolbarCompact) setToolbarCompact(true)
+                                        } else if (dy > threshold) {
+                                            var changed = false
+                                            if (!bottomNavRevealed) {
+                                                bottomNavRevealed = true
+                                                changed = true
+                                            }
+                                            if (toolbarCompact) {
+                                                setToolbarCompact(false)
+                                            } else if (changed) {
+                                                syncBottomChromeStyle(animate = true)
+                                            }
+                                        }
+                                    }
+                                    scrollTouchStartY = event.rawY
+                                }
+                            }
+                        }
+                        android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                            scrollTrackingActive = false
+                        }
+                    }
+                } else {
+                    scrollTrackingActive = false
+                }
                 return super.dispatchTouchEvent(event)
             }
         }.apply {
@@ -512,14 +711,14 @@ class MainActivity : AppCompatActivity() {
         toolbar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(16.dp, 10.dp, 16.dp, 10.dp)
+            setPadding(12.dp, 8.dp, 12.dp, 8.dp)
             setBackgroundColor(themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background))
             visibility = View.GONE
         }
 
         searchBarShape = com.google.android.material.shape.MaterialShapeDrawable(
             com.google.android.material.shape.ShapeAppearanceModel.builder()
-                .setAllCornerSizes(8.dp.toFloat())
+                .setAllCornerSizes(20.dp.toFloat())
                 .build()
         ).apply {
             fillColor = android.content.res.ColorStateList.valueOf(
@@ -528,13 +727,7 @@ class MainActivity : AppCompatActivity() {
                     R.color.zero_surface
                 )
             )
-            strokeWidth = 1.dp.toFloat()
-            strokeColor = android.content.res.ColorStateList.valueOf(
-                themedColor(
-                    com.google.android.material.R.attr.colorOutlineVariant,
-                    R.color.zero_hint
-                )
-            )
+            strokeWidth = 0f
         }
 
         addressBarContainer = LinearLayout(this).apply {
@@ -544,11 +737,35 @@ class MainActivity : AppCompatActivity() {
             clipToOutline = false
             elevation = 0f
             stateListAnimator = null
+            setPadding(4.dp, 0, 4.dp, 0)
+        }
+
+        pageMenuButton = TextView(this).apply {
+            text = "aA"
+            textSize = 15f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text))
+            contentDescription = "Page menu"
+            isClickable = true
+            isFocusable = true
+            setOnClickListener { showPageMenu(it) }
+        }
+        addressBarContainer.addView(
+            pageMenuButton,
+            LinearLayout.LayoutParams(44.dp, 46.dp)
+        )
+
+        urlCenterContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            isClickable = true
+            isFocusable = false
         }
 
         securityIndicator = ImageView(this).apply {
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-            setPadding(10.dp, 7.dp, 2.dp, 7.dp)
+            setPadding(4.dp, 11.dp, 2.dp, 11.dp)
             imageTintList = android.content.res.ColorStateList.valueOf(
                 themedColor(
                     com.google.android.material.R.attr.colorOnSurfaceVariant,
@@ -561,37 +778,158 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener { showConnectionSecurityDetails() }
         }
 
-        addressBarContainer.addView(
+        urlCenterContainer.addView(
             securityIndicator,
-            LinearLayout.LayoutParams(36.dp, 48.dp)
+            LinearLayout.LayoutParams(24.dp, 46.dp)
         )
 
         addressBar = EditText(this).apply {
             hint = "Search or enter website"
             setSingleLine(true)
+            ellipsize = android.text.TextUtils.TruncateAt.END
             imeOptions = EditorInfo.IME_ACTION_GO
             setSelectAllOnFocus(true)
-            textSize = 15f
+            textSize = 15.5f
+            gravity = Gravity.CENTER_VERTICAL
             setTextColor(themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text))
             setHintTextColor(themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint))
             background = null
-            setPadding(14.dp, 0, 8.dp, 0)
+            setPadding(4.dp, 0, 4.dp, 0)
+        }
+        attachDoubleTapDismiss(addressBar, isActive = { addressBar.hasFocus() }) {
+            hideAddressBarKeyboard()
+            clearAddressBarFocus()
         }
 
-        fun updateAddressBarOutline(focused: Boolean) {
-            // Safari-inspired restrained chrome: focus does not introduce a bright accent.
-            searchBarShape.strokeWidth = 1.dp.toFloat()
-            searchBarShape.strokeColor = android.content.res.ColorStateList.valueOf(
-                themedColor(
-                    com.google.android.material.R.attr.colorOutlineVariant,
-                    R.color.zero_hint
+        fun updateAddressBarLayoutForFocus(focused: Boolean) {
+            val onHome = ::browser.isInitialized && browser in homeTabs
+            val barH = if (isBottomAddressBar()) 46.dp else 40.dp
+            if (focused) {
+                if (toolbarCompact) setToolbarCompact(false)
+                pageMenuButton.visibility = View.GONE
+                securityIndicator.visibility = View.GONE
+                reloadButton.visibility = View.VISIBLE
+                urlCenterContainer.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+                addressBar.layoutParams = LinearLayout.LayoutParams(0, barH, 1f)
+                addressBar.gravity = Gravity.START or Gravity.CENTER_VERTICAL
+            } else {
+                pageMenuButton.visibility = if (onHome || toolbarCompact) View.GONE else View.VISIBLE
+                reloadButton.visibility = if (onHome || toolbarCompact) View.GONE else View.VISIBLE
+                urlCenterContainer.gravity = Gravity.CENTER
+                addressBar.layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    barH
                 )
-            )
-            searchBarShape.invalidateSelf()
+                addressBar.gravity = Gravity.CENTER_VERTICAL
+                if (::browser.isInitialized) {
+                    updateSecurityIndicator(browser, browser.url.orEmpty())
+                }
+            }
+            updateAddressBarStartPadding()
+            updateRightAddressButton()
+            syncBottomChromeStyle(animate = false)
+        }
+
+        addressBar.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: android.text.Editable?) {
+                if (addressBar.hasFocus()) updateRightAddressButton()
+            }
+        })
+
+        val swipeSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop.toFloat()
+        var swipeDownX = 0f
+        var swipeDownY = 0f
+        var swipeDragging = false
+        var urlCenterDoubleTapDismissed = false
+        val urlCenterDoubleTapDetector = android.view.GestureDetector(
+            this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                    if (addressBar.hasFocus()) {
+                        urlCenterDoubleTapDismissed = true
+                        hideAddressBarKeyboard()
+                        clearAddressBarFocus()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+        urlCenterContainer.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                urlCenterDoubleTapDismissed = false
+            }
+            if (addressBar.hasFocus() || urlCenterDoubleTapDismissed) {
+                urlCenterDoubleTapDetector.onTouchEvent(event)
+                if (urlCenterDoubleTapDismissed) {
+                    if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                        event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                    ) {
+                        urlCenterDoubleTapDismissed = false
+                    }
+                    return@setOnTouchListener true
+                }
+            }
+            if (addressBar.hasFocus() || !::browser.isInitialized || browser in homeTabs) {
+                if (event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                    addressBar.requestFocus()
+                    val imm = getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                    imm?.showSoftInput(addressBar, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                }
+                return@setOnTouchListener true
+            }
+            when (event.actionMasked) {
+                android.view.MotionEvent.ACTION_DOWN -> {
+                    swipeDownX = event.rawX
+                    swipeDownY = event.rawY
+                    swipeDragging = false
+                    true
+                }
+                android.view.MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - swipeDownX
+                    val dy = event.rawY - swipeDownY
+                    if (!swipeDragging && kotlin.math.abs(dx) > swipeSlop && kotlin.math.abs(dx) > kotlin.math.abs(dy) * 1.3f) {
+                        swipeDragging = true
+                    }
+                    if (swipeDragging) {
+                        addressBarContainer.translationX = dx.coerceIn(-48.dp.toFloat(), 48.dp.toFloat())
+                    }
+                    true
+                }
+                android.view.MotionEvent.ACTION_UP, android.view.MotionEvent.ACTION_CANCEL -> {
+                    val dx = event.rawX - swipeDownX
+                    addressBarContainer.animate().translationX(0f).setDuration(150L).start()
+                    if (swipeDragging && event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        val threshold = 48.dp.toFloat()
+                        if (dx < -threshold) {
+                            if (activeTabIndex + 1 < tabs.size) {
+                                switchToTab(activeTabIndex + 1)
+                            } else {
+                                createNewTab(isPrivate = browser in privateTabs)
+                            }
+                        } else if (dx > threshold && activeTabIndex > 0) {
+                            switchToTab(activeTabIndex - 1)
+                        }
+                    } else if (!swipeDragging && event.actionMasked == android.view.MotionEvent.ACTION_UP) {
+                        if (toolbarCompact) {
+                            bottomNavRevealed = false
+        setToolbarCompact(false)
+                        }
+                        addressBar.requestFocus()
+                        val imm = getSystemService(INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+                        imm?.showSoftInput(addressBar, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT)
+                    }
+                    swipeDragging = false
+                    true
+                }
+                else -> false
+            }
         }
 
         addressBar.setOnFocusChangeListener { _, focused ->
-            updateAddressBarOutline(focused)
+            updateAddressBarLayoutForFocus(focused)
             if (focused) {
                 prefetchConfiguredSearchEngineHost()
             }
@@ -611,9 +949,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        addressBarContainer.addView(
+        urlCenterContainer.addView(
             addressBar,
-            LinearLayout.LayoutParams(0, 48.dp, 1f)
+            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, 46.dp)
+        )
+        addressBarContainer.addView(
+            urlCenterContainer,
+            LinearLayout.LayoutParams(0, 46.dp, 1f)
         )
 
         reloadButton = ImageButton(this).apply {
@@ -627,6 +969,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 0, 0, 0)
 
             setOnClickListener {
+                if (addressBar.hasFocus()) {
+                    addressBar.text.clear()
+                    return@setOnClickListener
+                }
                 if (pageProgress.visibility == View.VISIBLE &&
                     pageProgress.progress < 100
                 ) {
@@ -643,12 +989,12 @@ class MainActivity : AppCompatActivity() {
 
         addressBarContainer.addView(
             reloadButton,
-            LinearLayout.LayoutParams(44.dp, 48.dp)
+            LinearLayout.LayoutParams(44.dp, 46.dp)
         )
 
         toolbar.addView(
             addressBarContainer,
-            LinearLayout.LayoutParams(0, 48.dp, 1f)
+            LinearLayout.LayoutParams(0, 50.dp, 1f)
         )
 
         pageProgress = android.widget.ProgressBar(
@@ -721,6 +1067,20 @@ class MainActivity : AppCompatActivity() {
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
         )
+        val offlineOverlay = buildOfflineErrorOverlay()
+        offlineErrorOverlay = offlineOverlay
+        pageContainer.addView(
+            offlineOverlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        runCatching {
+            val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            cm?.registerDefaultNetworkCallback(connectivityNetworkCallback)
+            networkCallbackRegistered = cm != null
+        }
 
         root.addView(toolbar)
         root.addView(
@@ -731,8 +1091,17 @@ class MainActivity : AppCompatActivity() {
             )
         )
 
+        contentFrame = FrameLayout(this).apply {
+            addView(
+                pageContainer,
+                FrameLayout.LayoutParams(
+                    FrameLayout.LayoutParams.MATCH_PARENT,
+                    FrameLayout.LayoutParams.MATCH_PARENT
+                )
+            )
+        }
         root.addView(
-            pageContainer,
+            contentFrame,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
@@ -743,7 +1112,7 @@ class MainActivity : AppCompatActivity() {
         navigationBar = BottomNavigationView(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                64.dp
+                46.dp
             )
             val surfaceColor = themedColor(
                 com.google.android.material.R.attr.colorSurface,
@@ -757,22 +1126,11 @@ class MainActivity : AppCompatActivity() {
                 com.google.android.material.R.attr.colorOnSurfaceVariant,
                 R.color.zero_hint
             )
-            val hairlineColor = androidx.core.graphics.ColorUtils.setAlphaComponent(secondaryTextColor, 34)
-            background = android.graphics.drawable.LayerDrawable(
-                arrayOf(
-                    android.graphics.drawable.ColorDrawable(hairlineColor),
-                    android.graphics.drawable.ColorDrawable(surfaceColor)
-                )
-            ).apply {
-                setLayerInset(1, 0, 1.dp, 0, 0)
-            }
+            background = android.graphics.drawable.ColorDrawable(surfaceColor)
             elevation = 0f
             labelVisibilityMode = BottomNavigationView.LABEL_VISIBILITY_UNLABELED
             isItemHorizontalTranslationEnabled = false
-            isItemActiveIndicatorEnabled = true
-            itemActiveIndicatorColor = android.content.res.ColorStateList.valueOf(
-                androidx.core.graphics.ColorUtils.setAlphaComponent(primaryColor, 28)
-            )
+            isItemActiveIndicatorEnabled = false
             itemIconSize = 22.dp
             itemIconTintList = android.content.res.ColorStateList(
                 arrayOf(
@@ -783,21 +1141,21 @@ class MainActivity : AppCompatActivity() {
             )
             setItemRippleColor(
                 android.content.res.ColorStateList.valueOf(
-                    androidx.core.graphics.ColorUtils.setAlphaComponent(primaryColor, 24)
+                    androidx.core.graphics.ColorUtils.setAlphaComponent(primaryColor, 20)
                 )
             )
-            minimumHeight = 64.dp
-            setPadding(8.dp, 2.dp, 8.dp, 2.dp)
+            minimumHeight = 46.dp
+            setPadding(8.dp, 0, 8.dp, 0)
 
-            menu.add(android.view.Menu.NONE, navHomeId, 0, "Home")
-                .setIcon(R.drawable.ic_nav_home)
-                .contentDescription = "Home"
-            menu.add(android.view.Menu.NONE, navBookmarkAddId, 1, "Add bookmark")
-                .setIcon(R.drawable.ic_nav_bookmark_add)
-                .contentDescription = "Add bookmark"
-            menu.add(android.view.Menu.NONE, navNewTabId, 2, "New tab")
+            menu.add(android.view.Menu.NONE, navHistoryId, 0, "History")
+                .setIcon(R.drawable.ic_menu_history)
+                .contentDescription = "History"
+            menu.add(android.view.Menu.NONE, navNewTabId, 1, "New tab")
                 .setIcon(R.drawable.ic_nav_add)
-                .contentDescription = "Create new tab"
+                .contentDescription = "New tab"
+            menu.add(android.view.Menu.NONE, navHomeId, 2, "Home")
+                .setIcon(R.drawable.ic_nav_home)
+                .contentDescription = "Home & Bookmarks"
             menu.add(android.view.Menu.NONE, navTabsId, 3, "Tabs 1")
                 .setIcon(createTabCountIconDrawable(1))
                 .contentDescription = "Open tabs"
@@ -812,18 +1170,14 @@ class MainActivity : AppCompatActivity() {
             navigationBar,
             LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                64.dp
+                46.dp
             )
         )
+        applyAddressBarPosition()
 
         setContentView(root)
 
-        window.statusBarColor = android.graphics.Color.TRANSPARENT
-        window.navigationBarColor = android.graphics.Color.TRANSPARENT
-
-        val initialNightMode =
-            (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
-                Configuration.UI_MODE_NIGHT_YES
+        val initialNightMode = isDarkModeActive()
 
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = !initialNightMode
@@ -835,11 +1189,17 @@ class MainActivity : AppCompatActivity() {
                 WindowInsetsCompat.Type.systemBars() or
                     WindowInsetsCompat.Type.displayCutout()
             )
+            val imeInsets = insets.getInsets(WindowInsetsCompat.Type.ime())
+            val imeVisible = imeInsets.bottom > 0
+            if (imeVisible != keyboardVisible) {
+                keyboardVisible = imeVisible
+                syncNavigationBarVisibility()
+            }
             view.setPadding(
                 safeInsets.left,
                 safeInsets.top,
                 safeInsets.right,
-                safeInsets.bottom
+                maxOf(safeInsets.bottom, imeInsets.bottom)
             )
             insets
         }
@@ -859,8 +1219,7 @@ class MainActivity : AppCompatActivity() {
 
             if (keyboardNowVisible != keyboardVisible) {
                 keyboardVisible = keyboardNowVisible
-                navigationBar.visibility =
-                    if (keyboardVisible) View.GONE else View.VISIBLE
+                syncNavigationBarVisibility()
             }
         }
 
@@ -873,18 +1232,22 @@ class MainActivity : AppCompatActivity() {
         navigationBar.setOnItemSelectedListener { item ->
             animateNavigationItem(item.itemId)
             when (item.itemId) {
-                navHomeId -> {
-                    showHome()
-                    updateNavigationButtons()
-                    true
-                }
-                navBookmarkAddId -> {
-                    addBookmark()
+                navHistoryId -> {
+                    showHistory()
                     false
                 }
                 navNewTabId -> {
-                    createNewTab(isPrivate = browser in privateTabs)
+                    createNewTab(isPrivate = ::browser.isInitialized && browser in privateTabs)
                     false
+                }
+                navHomeId -> {
+                    if (::browser.isInitialized && browser in homeTabs) {
+                        showBookmarks()
+                    } else {
+                        showHome()
+                        updateNavigationButtons()
+                    }
+                    true
                 }
                 navTabsId -> {
                     showTabSwitcher()
@@ -935,12 +1298,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mobileUserAgent(): String {
-        // Use a conventional Android Chrome-style mobile UA. The previous
-        // Safari 60.5 token was obsolete and caused some responsive sites
-        // (including search providers) to classify WPE inconsistently.
-        return "Mozilla/5.0 (Linux; Android " + android.os.Build.VERSION.RELEASE +
-            "; " + android.os.Build.MODEL +
-            ") AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+        // Brave/Chromium Reduced User-Agent: masks real Android version and device model
+        // to prevent passive device fingerprinting while preserving site compatibility.
+        return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+            "(KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
     }
 
     private fun desktopUserAgent(): String {
@@ -951,9 +1312,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun mobileWebKitUserAgent(): String {
-        return "Mozilla/5.0 (Linux; Android " + android.os.Build.VERSION.RELEASE +
-            "; " + android.os.Build.MODEL +
-            ") AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.2 Mobile Safari/605.1.15"
+        return "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/605.1.15 " +
+            "(KHTML, like Gecko) Version/18.2 Mobile Safari/605.1.15"
     }
 
     private fun desktopWebKitUserAgent(): String {
@@ -1343,7 +1703,7 @@ class MainActivity : AppCompatActivity() {
                 else -> null
             }
         }.joinToString(" and ")
-        val dialog = android.app.AlertDialog.Builder(this)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Media permission")
             .setMessage("$host wants to use your $labels.")
             .setPositiveButton("Allow") { _, _ ->
@@ -1441,7 +1801,7 @@ class MainActivity : AppCompatActivity() {
         pendingNotificationPermissionView = view
 
         val host = request.origin.host ?: origin
-        val dialog = android.app.AlertDialog.Builder(this@MainActivity)
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Notification permission")
             .setMessage("$host wants to show notifications.")
             .setPositiveButton("Allow") { _, _ ->
@@ -1689,35 +2049,41 @@ class MainActivity : AppCompatActivity() {
         scheduleStatsFlush()
     }
 
-    private fun applyAdblockPolicyToTab(view: WebView) {
+    private fun applyAdblockPolicyToTab(view: WebView, overrideUrl: String? = null) {
         val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
-        val adblockEnabled = prefs.getBoolean("adblock_enabled", true)
+        val shieldOverride = SiteShieldPolicy.loadOverride(
+            getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE),
+            overrideUrl ?: view.url
+        )
+        val adblockEnabled = SiteShieldPolicy.effectiveAdblock(
+            prefs.getBoolean("adblock_enabled", true),
+            shieldOverride
+        )
         val scriptBlockEnabled = prefs.getBoolean("adblock_script_blocking_enabled", true)
         val cosmeticEnabled = prefs.getBoolean("adblock_cosmetic_enabled", true)
         val cookieBlockEnabled = prefs.getBoolean("adblock_cookie_blocking_enabled", true)
+        val aggressiveAdblock = prefs.getString("adblock_mode", "standard") == "aggressive"
 
         view.setAdblockPolicy(
             adblockEnabled,
             scriptBlockEnabled,
             cosmeticEnabled,
-            cookieBlockEnabled
+            cookieBlockEnabled,
+            aggressiveAdblock
         )
         view.setAdblockBlockedListener { category, _ ->
             recordAdblockBlocked(category)
         }
         if (!adblockEnabled) {
             view.removeContentFilter("zero-browser-adblock")
+        } else {
+            prepareAndInstallAdblockForTab(view)
         }
     }
 
     private fun applyAdblockPolicyToAllTabs() {
-        val adblockEnabled = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
-            .getBoolean("adblock_enabled", true)
         tabs.toList().forEach { tab ->
             applyAdblockPolicyToTab(tab)
-            if (adblockEnabled) {
-                prepareAndInstallAdblockForTab(tab)
-            }
         }
     }
 
@@ -1866,6 +2232,15 @@ class MainActivity : AppCompatActivity() {
         sourceStamp: Long
     ) {
         if (view !in tabs || isFinishing || isDestroyed) return
+        val adblockDir = java.io.File(filesDir, "adblock")
+        val hasCompiledRustEngine = java.io.File(adblockDir, "engine.dat").let { it.isFile && it.length() > 0L }
+        if (hasCompiledRustEngine) {
+            // Let the Rust ZeroWebExtension engine handle all network blocking so
+            // Standard/Aggressive modes, script/cookie policies, and Privacy Dashboard
+            // stats stay 100% accurate instead of being silently dropped by WebKit's filter.
+            view.removeContentFilter("zero-browser-adblock")
+            return
+        }
         try {
             val storeDirectory = java.io.File(filesDir, "adblock/compiled-store")
             if (!storeDirectory.exists() && !storeDirectory.mkdirs()) {
@@ -1998,10 +2373,46 @@ class MainActivity : AppCompatActivity() {
                     val uri = request.url
                     val scheme = uri.scheme?.lowercase() ?: return true
                     if (request.isForMainFrame()) {
-                        val cleanedUrl = cleanTrackingParameters(uri.toString())
-                        if (cleanedUrl != uri.toString()) {
-                            loadUrlWithHttpsFirst(view, cleanedUrl)
-                            return true
+                        if (request.isRedirect() && (scheme == "http" || scheme == "https")) {
+                            val now = android.os.SystemClock.elapsedRealtime()
+                            val host = uri.host.orEmpty().lowercase()
+                            val prev = redirectChainState[view]
+                            val nextCount = if (prev != null && now - prev.first < 3500L && host != prev.third) {
+                                prev.second + 1
+                            } else {
+                                1
+                            }
+                            redirectChainState[view] = Triple(now, nextCount, host)
+                            val adblockActive = SiteShieldPolicy.effectiveAdblock(
+                                getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+                                    .getBoolean("adblock_enabled", true),
+                                SiteShieldPolicy.loadOverride(
+                                    getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE),
+                                    view.url
+                                )
+                            )
+                            if (adblockActive && nextCount >= 4) {
+                                redirectChainState.remove(view)
+                                PrivacyDashboardStats.queueIncrement(ShieldStatCategory.ADS)
+                                scheduleStatsFlush()
+                                if (view === browser) {
+                                    Toast.makeText(
+                                        this@MainActivity,
+                                        "Blocked ad redirect chain",
+                                        Toast.LENGTH_SHORT
+                                    ).show()
+                                }
+                                return true
+                            }
+                        } else {
+                            redirectChainState.remove(view)
+                        }
+                        if (!request.isRedirect()) {
+                            val cleanedUrl = cleanTrackingParameters(uri.toString())
+                            if (cleanedUrl != uri.toString()) {
+                                loadUrlWithHttpsFirst(view, cleanedUrl)
+                                return true
+                            }
                         }
                         val desktopEnabled = getSharedPreferences(
                             "zero_browser_settings", MODE_PRIVATE
@@ -2009,12 +2420,43 @@ class MainActivity : AppCompatActivity() {
                         applyDesktopSite(view, desktopEnabled, uri.toString())
                     }
                     if (
-                        scheme == "http" &&
+                        (scheme == "http" || scheme == "https") &&
                         request.isForMainFrame() &&
                         getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
-                            .getBoolean("https_first_enabled", false)
+                            .getBoolean("safe_browsing_enabled", true) &&
+                        SafeBrowsingPolicy.isThreatUrl(uri.toString(), safeBrowsingBypassedHosts)
+                    ) {
+                        showSafeBrowsingWarning(view, uri.toString())
+                        return true
+                    }
+                    if (
+                        scheme == "http" &&
+                        request.isForMainFrame() &&
+                        !(request.isRedirect() && view in httpsFirstUpgrades) &&
+                        SiteShieldPolicy.effectiveHttpsFirst(
+                            getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+                                .getBoolean("https_first_enabled", true),
+                            SiteShieldPolicy.loadOverride(
+                                getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE),
+                                uri.toString()
+                            )
+                        )
                     ) {
                         loadUrlWithHttpsFirst(view, uri.toString())
+                        return true
+                    }
+                    if (scheme == "data" && request.isForMainFrame()) {
+                        android.util.Log.w(
+                            "ZeroBrowser",
+                            "Blocked top-level data: URI navigation for security"
+                        )
+                        if (view === browser) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Blocked unsafe top-level data: navigation",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
                         return true
                     }
                     when (scheme) {
@@ -2030,7 +2472,15 @@ class MainActivity : AppCompatActivity() {
                             return try {
                                 val intent = android.content.Intent(action, uri)
                                 if (intent.resolveActivity(packageManager) != null) {
-                                    startActivity(intent)
+                                    val host = BrowserUrlResolver.formatDisplayHost(view.url).ifBlank { "This page" }
+                                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                                        .setTitle("Open external app?")
+                                        .setMessage("$host wants to open an external app for this $scheme link.")
+                                        .setPositiveButton("Open") { _, _ ->
+                                            runCatching { startActivity(intent) }
+                                        }
+                                        .setNegativeButton("Cancel", null)
+                                        .show()
                                 } else {
                                     Toast.makeText(
                                         this@MainActivity,
@@ -2061,11 +2511,20 @@ class MainActivity : AppCompatActivity() {
                     ).getBoolean("desktop_site", false)
                     applyDesktopSite(view, desktopEnabled, uri)
                     applyJavaScriptSetting(view, uri)
+                    applyAdblockPolicyToTab(view, uri)
+                    applyPrivacyScript(view, uri)
                     sslFailedTabs.remove(view)
+                    offlineErrorByTab.remove(view)
+                    if (view === browser) syncOfflineErrorOverlay()
+                    userStoppedTabs.remove(view)
+                    jsDialogCountsByTab.remove(view)
+                    jsDialogSuppressedTabs.remove(view)
                     tabScrollPositions.remove(view)
                     loadingTabs.add(view)
 
                     if (tabs.indexOf(view) == activeTabIndex && view !in homeTabs) {
+                        bottomNavRevealed = false
+                        syncBottomChromeStyle(animate = false)
                         pageProgress.progress = 0
                         updateLoadingUi()
                         setSecurityIndicatorGone()
@@ -2074,11 +2533,19 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageStarted(view: WebView, url: String) {
                     if (view !in tabs) return
+                    offlineErrorByTab.remove(view)
+                    if (view === browser) syncOfflineErrorOverlay()
                     userStoppedTabs.remove(view)
                     loadingTabs.add(view)
                     if (tabs.indexOf(view) == activeTabIndex && view !in homeTabs) {
+                        bottomNavRevealed = false
+                        syncBottomChromeStyle(animate = false)
                         pageProgress.progress = 0
-                        if (!addressBar.hasFocus()) showCleanUrlInAddressBar(view, url)
+                        if (!addressBar.hasFocus()) {
+                            if (!toolbarCompact && ::pageMenuButton.isInitialized) pageMenuButton.visibility = View.VISIBLE
+                            if (!toolbarCompact && ::reloadButton.isInitialized) reloadButton.visibility = View.VISIBLE
+                            showCleanUrlInAddressBar(view, url)
+                        }
                         updateLoadingUi()
                         setSecurityIndicatorGone()
                     }
@@ -2135,20 +2602,45 @@ class MainActivity : AppCompatActivity() {
                             ).show()
                         }
                     }
-                    userStoppedTabs.remove(view)
+                    val wasUserStopped = userStoppedTabs.remove(view)
+                    redirectChainState.remove(view)
                     loadingTabs.remove(view)
                     if (error.errorCode ==
                         org.wpewebkit.wpeview.WPEResourceError.ERROR_FAILED_SSL_HANDSHAKE
                     ) {
                         sslFailedTabs.add(view)
+                    } else if (!wasUserStopped && upgrade == null) {
+                        offlineErrorByTab[view] = request.url.toString() to error.errorCode
                     }
-                    if (tabs.indexOf(view) != activeTabIndex ||
-                        !::securityIndicator.isInitialized
-                    ) return
+                    if (tabs.indexOf(view) != activeTabIndex) return
+                    updateLoadingUi()
+                    syncOfflineErrorOverlay()
+                    if (!::securityIndicator.isInitialized) return
 
                     if (view in sslFailedTabs) {
                         updateSecurityIndicator(view, view.url.orEmpty())
+                        showSslErrorInterstitial(view, request.url.toString())
                     }
+                }
+
+                override fun onReceivedHttpAuthRequest(
+                    view: WebView,
+                    handler: WebViewClient.HttpAuthHandler,
+                    host: String,
+                    realm: String
+                ) {
+                    if (view !in tabs || isFinishing || isDestroyed) {
+                        handler.cancel()
+                        return
+                    }
+                    showHttpAuthDialog(view, handler, host, realm)
+                }
+
+                override fun onHttpAuthRequestCanceled(
+                    view: WebView,
+                    handler: WebViewClient.HttpAuthHandler
+                ) {
+                    pendingHttpAuthDialogs.remove(handler)?.dismiss()
                 }
 
                 override fun onPageFinished(view: WebView, url: String) {
@@ -2160,6 +2652,7 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     userStoppedTabs.remove(view)
+                    redirectChainState.remove(view)
                     loadingTabs.remove(view)
                     if (tabs.indexOf(view) == activeTabIndex && view !in homeTabs) {
                         if (!addressBar.hasFocus()) {
@@ -2274,13 +2767,31 @@ class MainActivity : AppCompatActivity() {
                 message: String?,
                 result: org.wpewebkit.wpeview.WPEJsResult
             ): Boolean {
-                val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
-                android.app.AlertDialog.Builder(this@MainActivity)
-                    .setTitle(if (host.isNullOrBlank()) "JavaScript alert" else host)
+                if (view in jsDialogSuppressedTabs) {
+                    result.cancel()
+                    return true
+                }
+                val count = (jsDialogCountsByTab[view] ?: 0) + 1
+                jsDialogCountsByTab[view] = count
+                val host = BrowserUrlResolver.formatDisplayHost(url).ifBlank { "JavaScript alert" }
+                val suppressBox = if (count >= 2) {
+                    android.widget.CheckBox(this@MainActivity).apply {
+                        text = "Prevent this page from creating additional dialogs"
+                    }
+                } else null
+                val builder = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                    .setTitle(host)
                     .setMessage(message.orEmpty())
-                    .setPositiveButton("OK") { _, _ -> result.confirm() }
-                    .setOnCancelListener { result.cancel() }
-                    .show()
+                    .setPositiveButton("OK") { _, _ ->
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.confirm()
+                    }
+                    .setOnCancelListener {
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.cancel()
+                    }
+                if (suppressBox != null) builder.setView(suppressBox)
+                builder.show()
                 return true
             }
 
@@ -2290,14 +2801,35 @@ class MainActivity : AppCompatActivity() {
                 message: String?,
                 result: org.wpewebkit.wpeview.WPEJsResult
             ): Boolean {
-                val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
-                android.app.AlertDialog.Builder(this@MainActivity)
-                    .setTitle(if (host.isNullOrBlank()) "Confirm" else host)
+                if (view in jsDialogSuppressedTabs) {
+                    result.cancel()
+                    return true
+                }
+                val count = (jsDialogCountsByTab[view] ?: 0) + 1
+                jsDialogCountsByTab[view] = count
+                val host = BrowserUrlResolver.formatDisplayHost(url).ifBlank { "Confirm" }
+                val suppressBox = if (count >= 2) {
+                    android.widget.CheckBox(this@MainActivity).apply {
+                        text = "Prevent this page from creating additional dialogs"
+                    }
+                } else null
+                val builder = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                    .setTitle(host)
                     .setMessage(message.orEmpty())
-                    .setPositiveButton("OK") { _, _ -> result.confirm() }
-                    .setNegativeButton("Cancel") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
-                    .show()
+                    .setPositiveButton("OK") { _, _ ->
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.confirm()
+                    }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.cancel()
+                    }
+                    .setOnCancelListener {
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.cancel()
+                    }
+                if (suppressBox != null) builder.setView(suppressBox)
+                builder.show()
                 return true
             }
 
@@ -2308,7 +2840,13 @@ class MainActivity : AppCompatActivity() {
                 defaultValue: String,
                 result: org.wpewebkit.wpeview.WPEJsPromptResult
             ): Boolean {
-                val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
+                if (view in jsDialogSuppressedTabs) {
+                    result.cancel()
+                    return true
+                }
+                val count = (jsDialogCountsByTab[view] ?: 0) + 1
+                jsDialogCountsByTab[view] = count
+                val host = BrowserUrlResolver.formatDisplayHost(url).ifBlank { "Input requested" }
                 val input = EditText(this@MainActivity).apply {
                     setText(defaultValue)
                     setSingleLine(true)
@@ -2317,16 +2855,33 @@ class MainActivity : AppCompatActivity() {
                         imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
                     }
                 }
+                val container = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(20.dp, 8.dp, 20.dp, 4.dp)
+                    addView(input)
+                }
+                val suppressBox = if (count >= 2) {
+                    android.widget.CheckBox(this@MainActivity).apply {
+                        text = "Prevent this page from creating additional dialogs"
+                    }.also { container.addView(it) }
+                } else null
 
-                android.app.AlertDialog.Builder(this@MainActivity)
-                    .setTitle(if (host.isNullOrBlank()) "Input requested" else host)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                    .setTitle(host)
                     .setMessage(message.orEmpty())
-                    .setView(input)
+                    .setView(container)
                     .setPositiveButton("OK") { _, _ ->
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
                         result.confirm(input.text.toString())
                     }
-                    .setNegativeButton("Cancel") { _, _ -> result.cancel() }
-                    .setOnCancelListener { result.cancel() }
+                    .setNegativeButton("Cancel") { _, _ ->
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.cancel()
+                    }
+                    .setOnCancelListener {
+                        if (suppressBox?.isChecked == true) jsDialogSuppressedTabs.add(view)
+                        result.cancel()
+                    }
                     .show()
                 return true
             }
@@ -2338,7 +2893,7 @@ class MainActivity : AppCompatActivity() {
                 result: org.wpewebkit.wpeview.WPEJsResult
             ): Boolean {
                 val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
-                android.app.AlertDialog.Builder(this@MainActivity)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                     .setTitle(if (host.isNullOrBlank()) "Leave this page?" else "Leave $host?")
                     .setMessage(message?.takeIf { it.isNotBlank() }
                         ?: "This page wants to confirm that you want to leave.")
@@ -2414,7 +2969,7 @@ class MainActivity : AppCompatActivity() {
                         pendingWebsitePermissionView = view
 
                         val host = request.origin.host ?: origin
-                        val dialog = android.app.AlertDialog.Builder(this@MainActivity)
+                        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                             .setTitle("Location permission")
                             .setMessage("$host wants to access your device location.")
                             .setPositiveButton("Allow") { _, _ ->
@@ -2636,7 +3191,7 @@ class MainActivity : AppCompatActivity() {
                 } else {
                     View.VISIBLE
                 }
-                navigationBar.visibility = View.VISIBLE
+                syncNavigationBarVisibility()
 
                 WindowInsetsControllerCompat(
                     window,
@@ -2906,8 +3461,6 @@ class MainActivity : AppCompatActivity() {
                     .build()
             ).apply {
                 fillColor = android.content.res.ColorStateList.valueOf(surface)
-                strokeWidth = 1.dp.toFloat()
-                strokeColor = android.content.res.ColorStateList.valueOf(outlineColor)
                 elevation = 14.dp.toFloat()
             }
         }
@@ -3172,8 +3725,15 @@ class MainActivity : AppCompatActivity() {
     ) {
         val suggestedName = download.getSuggestedFileName()
             .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+            .trimStart('.')
             .take(180)
             .ifBlank { "download" }
+        val dangerousExts = setOf(
+            "apk", "apks", "xapk", "exe", "bat", "cmd", "sh", "msi", "vbs", "ps1", "dex", "jar"
+        )
+        val ext = suggestedName.substringAfterLast('.', "").lowercase()
+        val isPotentiallyDangerous = ext in dangerousExts ||
+            download.getMimeType().equals("application/vnd.android.package-archive", ignoreCase = true)
 
         val nameInput = EditText(this).apply {
             setText(suggestedName)
@@ -3204,17 +3764,38 @@ class MainActivity : AppCompatActivity() {
                 textSize = 13f
                 setPadding(0, 14.dp, 0, 0)
             })
+            if (privateBrowsing) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Note: Downloaded files are saved to shared Downloads/Zero Browser storage and remain on your device after closing private tabs."
+                    textSize = 12.5f
+                    setPadding(0, 10.dp, 0, 0)
+                })
+            }
+            if (isPotentiallyDangerous) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Warning: This file type (.$ext) can install apps or run code on your device. Only download from trusted sources."
+                    textSize = 13f
+                    setTextColor(
+                        themedColor(
+                            com.google.android.material.R.attr.colorError,
+                            android.R.color.holo_red_dark
+                        )
+                    )
+                    setPadding(0, 12.dp, 0, 0)
+                })
+            }
         }
 
-        android.app.AlertDialog.Builder(this)
-            .setTitle("Download file?")
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle(if (isPotentiallyDangerous) "Download potentially unsafe file?" else "Download file?")
             .setView(details)
             .setPositiveButton("Download") { _, _ ->
                 val chosenName = nameInput.text.toString().trim()
                     .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                    .trimStart('.')
                     .take(180)
 
-                if (chosenName.isBlank()) {
+                if (chosenName.isBlank() || chosenName == "." || chosenName == "..") {
                     download.cancel()
                     Toast.makeText(this, "Invalid file name", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
@@ -3263,7 +3844,7 @@ class MainActivity : AppCompatActivity() {
                         item.received = receivedBytes
                         item.total = totalBytes
 
-                        if (receivedBytes - item.lastHistorySavedBytes >= 1024L * 1024L) {
+                        if (receivedBytes - item.lastHistorySavedBytes >= 5L * 1024L * 1024L) {
                             item.lastHistorySavedBytes = receivedBytes
                             saveDownloadHistory()
                         }
@@ -3402,15 +3983,19 @@ class MainActivity : AppCompatActivity() {
                     item.temporaryFile = null
                     runOnUiThread {
                         if (item.privateSessionEnded || downloadItems.none { it === item }) return@runOnUiThread
-                        item.status = "Failed: $description"
+                        val wasCancelled = item.status == "Cancelled" ||
+                            errorCode == org.wpewebkit.wpeview.WPEDownload.ERROR_CANCELLED
+                        item.status = if (wasCancelled) "Cancelled" else "Failed: $description"
                         item.task = null
                         saveDownloadHistory()
                         renderDownloadManager()
-                        Toast.makeText(
-                            this@MainActivity,
-                            "Download failed: $description",
-                            Toast.LENGTH_LONG
-                        ).show()
+                        if (!wasCancelled) {
+                            Toast.makeText(
+                                this@MainActivity,
+                                "Download failed: $description",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
                     }
                 }
             })
@@ -3460,7 +4045,7 @@ class MainActivity : AppCompatActivity() {
             }
             getSharedPreferences("zero_download_history", MODE_PRIVATE)
                 .edit()
-                .putString("items", array.toString())
+                .putString("items", SecureStorage.encrypt(array.toString()))
                 .apply()
         } catch (error: Exception) {
             android.util.Log.e("ZeroBrowser", "Could not save download history", error)
@@ -3469,8 +4054,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadDownloadHistory() {
         try {
-            val json = getSharedPreferences("zero_download_history", MODE_PRIVATE)
+            val raw = getSharedPreferences("zero_download_history", MODE_PRIVATE)
                 .getString("items", "[]") ?: "[]"
+            val json = SecureStorage.decrypt(raw) ?: "[]"
             val array = org.json.JSONArray(json)
 
             downloadItems.clear()
@@ -3621,28 +4207,11 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(surfaceContainer)
         }
 
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            contentDescription = "Back"
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            setPadding(0, 0, 0, 0)
-            cornerRadius = 24.dp
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                themedColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.zero_surface)
-            )
-            setOnClickListener { downloadDialog?.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back"
+        ) { downloadDialog?.dismiss() }
         header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
 
         header.addView(TextView(this).apply {
@@ -3662,7 +4231,6 @@ class MainActivity : AppCompatActivity() {
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = 22.dp.toFloat()
                 setColor(surfaceContainer)
-                setStroke(1.dp, outline)
             }
         }
         val searchIcon = ImageView(this).apply {
@@ -3736,10 +4304,8 @@ class MainActivity : AppCompatActivity() {
                         cornerRadius = 18.dp.toFloat()
                         if (selected) {
                             setColor(themedColor(com.google.android.material.R.attr.colorSecondaryContainer, R.color.zero_surface))
-                            setStroke(1.dp, themedColor(com.google.android.material.R.attr.colorPrimary, R.color.zero_accent))
                         } else {
                             setColor(surfaceContainer)
-                            setStroke(1.dp, outline)
                         }
                     }
                     setOnClickListener {
@@ -3857,8 +4423,8 @@ class MainActivity : AppCompatActivity() {
                 insetBottom = 0
                 setPadding(0, 0, 0, 0)
                 cornerRadius = 24.dp
-                strokeColor = android.content.res.ColorStateList.valueOf(outlineColor)
-                backgroundTintList = android.content.res.ColorStateList.valueOf(cardColor)
+                strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
+                backgroundTintList = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
                 setOnClickListener { onClick() }
             }
         }
@@ -3960,8 +4526,6 @@ class MainActivity : AppCompatActivity() {
                         .build()
                 ).apply {
                     fillColor = android.content.res.ColorStateList.valueOf(cardColor)
-                    strokeWidth = 1.dp.toFloat()
-                    strokeColor = android.content.res.ColorStateList.valueOf(outlineColor)
                 }
             }
             val titleRow = LinearLayout(this).apply {
@@ -3995,6 +4559,10 @@ class MainActivity : AppCompatActivity() {
             card.addView(statusLabel)
 
             if (item.status == "Downloading" || item.status == "Saving") {
+                val primaryColor = themedColor(
+                    com.google.android.material.R.attr.colorPrimary,
+                    R.color.zero_accent
+                )
                 val progress = android.widget.ProgressBar(
                     this, null, android.R.attr.progressBarStyleHorizontal
                 ).apply {
@@ -4003,45 +4571,28 @@ class MainActivity : AppCompatActivity() {
                         ((item.received * 100) / item.total).toInt().coerceIn(0, 100)
                     } else 0
                     isIndeterminate = item.total <= 0
+                    progressTintList = android.content.res.ColorStateList.valueOf(primaryColor)
+                    indeterminateTintList = android.content.res.ColorStateList.valueOf(primaryColor)
                 }
                 item.progressView = progress
                 card.addView(progress, LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, 6.dp
                 ).apply { bottomMargin = 12.dp })
 
-                addActionRow(card, listOf(
-                    actionIconButton("Pause", R.drawable.ic_download_pause) {
-                        item.task?.cancel()
-                        item.status = "Paused"
-                        saveDownloadHistory()
-                        renderDownloadManager()
-                    },
-                    actionIconButton("Cancel", R.drawable.ic_download_cancel) {
-                        val activeTask = item.task
-                        item.status = "Cancelled"
-                        item.task = null
-                        activeTask?.cancel()
-                        item.temporaryFile?.delete()
-                        item.temporaryFile = null
-                        saveDownloadHistory()
-                        renderDownloadManager()
-                    }
-                ))
-            } else if (item.status == "Paused") {
-                addActionRow(card, listOf(
-                    actionIconButton("Resume", R.drawable.ic_download_resume) {
-                        item.status = "Downloading"
-                        saveDownloadHistory()
-                        renderDownloadManager()
-                    },
-                    actionIconButton("Cancel", R.drawable.ic_download_cancel) {
-                        item.status = "Cancelled"
-                        item.temporaryFile?.delete()
-                        item.temporaryFile = null
-                        saveDownloadHistory()
-                        renderDownloadManager()
-                    }
-                ))
+                if (item.status == "Downloading") {
+                    addActionRow(card, listOf(
+                        actionIconButton("Cancel", R.drawable.ic_download_cancel) {
+                            val activeTask = item.task
+                            item.status = "Cancelled"
+                            item.task = null
+                            activeTask?.cancel()
+                            item.temporaryFile?.delete()
+                            item.temporaryFile = null
+                            saveDownloadHistory()
+                            renderDownloadManager()
+                        }
+                    ))
+                }
             } else if (item.status == "Completed" && item.fileUri != null) {
                 val buttons = mutableListOf<com.google.android.material.button.MaterialButton>()
                 buttons.add(actionIconButton("Open", R.drawable.ic_download_open) {
@@ -4091,7 +4642,7 @@ class MainActivity : AppCompatActivity() {
                     locateDownloadedFile(item)
                 })
                 buttons.add(actionIconButton("Delete", R.drawable.ic_download_delete) {
-                    android.app.AlertDialog.Builder(this@MainActivity)
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                         .setTitle("Remove download entry?")
                         .setMessage(
                             "This removes the entry from Zero Browser history. " +
@@ -4111,8 +4662,17 @@ class MainActivity : AppCompatActivity() {
                 val buttons = mutableListOf<com.google.android.material.button.MaterialButton>()
                 if (item.sourceUrl.isNotBlank()) {
                     buttons.add(actionIconButton("Retry", R.drawable.ic_download_retry) {
-                        tabs.getOrNull(activeTabIndex)?.getPage()?.downloadUrl(item.sourceUrl)
-                        Toast.makeText(this@MainActivity, "Retrying download...", Toast.LENGTH_SHORT).show()
+                        val targetPage = tabs.getOrNull(activeTabIndex)?.getPage()
+                            ?: tabs.firstNotNullOfOrNull { it.getPage() }
+                        if (targetPage == null) {
+                            Toast.makeText(this@MainActivity, "Open a tab to retry this download", Toast.LENGTH_SHORT).show()
+                        } else {
+                            downloadItems.remove(item)
+                            saveDownloadHistory()
+                            renderDownloadManager()
+                            targetPage.downloadUrl(item.sourceUrl)
+                            Toast.makeText(this@MainActivity, "Retrying download...", Toast.LENGTH_SHORT).show()
+                        }
                     })
                 }
                 buttons.add(actionIconButton("Remove", R.drawable.ic_download_delete) {
@@ -4151,12 +4711,13 @@ class MainActivity : AppCompatActivity() {
             tab !in popupTabs && (tab in privateTabs) == isPrivate
         }
 
-        if (tabCount < 50) return true
+        val maxTabs = maxTabsForDevice()
+        if (tabCount < maxTabs) return true
 
         val message = if (isPrivate) {
-            "Maximum 50 private tabs allowed"
+            "Maximum $maxTabs private tabs allowed"
         } else {
-            "Maximum 50 normal tabs allowed"
+            "Maximum $maxTabs normal tabs allowed"
         }
 
         android.widget.Toast.makeText(
@@ -4227,7 +4788,7 @@ class MainActivity : AppCompatActivity() {
             val out = android.graphics.Bitmap.createBitmap(
                 targetW,
                 targetH,
-                android.graphics.Bitmap.Config.ARGB_8888
+                android.graphics.Bitmap.Config.RGB_565
             )
             val canvas = android.graphics.Canvas(out)
             val scale = targetW.toFloat() / source.width.toFloat()
@@ -4410,6 +4971,7 @@ class MainActivity : AppCompatActivity() {
 
         activeTabIndex = index
         browser = tabs[index]
+        updateWindowSecureFlag()
         updateAddressBarInputPrivacy()
         if (findTarget != null && findTarget !== browser) findDialog?.dismiss()
 
@@ -4434,6 +4996,8 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        bottomNavRevealed = false
+        setToolbarCompact(false)
         if (browser in homeTabs) {
             if (previousTab !== browser) {
                 homeSearchInput?.text?.clear()
@@ -4445,13 +5009,20 @@ class MainActivity : AppCompatActivity() {
             browser.visibility = View.GONE
             homeScreen.visibility = View.VISIBLE
             homeScreen.bringToFront()
-            setTopToolbarVisible(visible = false, animate = false)
+            setTopToolbarVisible(visible = isBottomAddressBar(), animate = false)
+            pageMenuButton.visibility = View.GONE
+            reloadButton.visibility = View.GONE
+            addressBar.hint = if (browser in privateTabs) "Search privately or enter URL" else "Search or enter website"
             addressBar.text.clear()
         } else {
             homeScreen.visibility = View.GONE
             browser.visibility = View.VISIBLE
             browser.bringToFront()
             setTopToolbarVisible(visible = true, animate = false)
+            if (!addressBar.hasFocus()) {
+                pageMenuButton.visibility = View.VISIBLE
+                reloadButton.visibility = View.VISIBLE
+            }
             if (addressBar.hasFocus()) {
                 addressBar.setText(browser.url ?: "")
                 addressBar.selectAll()
@@ -4469,6 +5040,141 @@ class MainActivity : AppCompatActivity() {
 
         updateNavigationButtons()
         updateTabButton()
+        syncOfflineErrorOverlay()
+        syncBottomChromeStyle(animate = false)
+    }
+
+    private fun isDeviceOnline(): Boolean {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java) ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+    }
+
+    private fun retryActiveOfflineTabIfOnline() {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::browser.isInitialized || browser in homeTabs) return@runOnUiThread
+            val failed = offlineErrorByTab[browser] ?: return@runOnUiThread
+            if (!isDeviceOnline()) return@runOnUiThread
+            offlineErrorByTab.remove(browser)
+            syncOfflineErrorOverlay()
+            loadUrlWithHttpsFirst(browser, failed.first)
+        }
+    }
+
+    private fun buildOfflineErrorOverlay(): LinearLayout {
+        val overlay = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(32.dp, 32.dp, 32.dp, 32.dp)
+            visibility = View.GONE
+            isClickable = true
+            isFocusable = true
+        }
+        val icon = ImageView(this).apply {
+            setImageResource(R.drawable.ic_offline_wifi)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        offlineIconView = icon
+        overlay.addView(icon, LinearLayout.LayoutParams(56.dp, 56.dp).apply {
+            bottomMargin = 18.dp
+        })
+        val title = TextView(this).apply {
+            textSize = 20f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        offlineTitleView = title
+        overlay.addView(title, LinearLayout.LayoutParams(-2, -2).apply {
+            bottomMargin = 8.dp
+        })
+        val subtitle = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
+        }
+        offlineSubtitleView = subtitle
+        overlay.addView(subtitle, LinearLayout.LayoutParams(-2, -2).apply {
+            bottomMargin = 10.dp
+        })
+        val codeView = TextView(this).apply {
+            textSize = 11.5f
+            gravity = Gravity.CENTER
+            letterSpacing = 0.04f
+        }
+        offlineCodeView = codeView
+        overlay.addView(codeView, LinearLayout.LayoutParams(-2, -2).apply {
+            bottomMargin = 22.dp
+        })
+        val retryBtn = com.google.android.material.button.MaterialButton(this).apply {
+            text = "Try again"
+            isAllCaps = false
+            cornerRadius = 20.dp
+            minimumHeight = 44.dp
+            setPadding(24.dp, 0, 24.dp, 0)
+            setOnClickListener {
+                if (!::browser.isInitialized || browser in homeTabs) return@setOnClickListener
+                val failed = offlineErrorByTab.remove(browser)
+                syncOfflineErrorOverlay()
+                val targetUrl = failed?.first ?: browser.url.orEmpty()
+                if (targetUrl.isNotBlank() && targetUrl != "about:blank") {
+                    loadUrlWithHttpsFirst(browser, targetUrl)
+                } else {
+                    browser.reload()
+                }
+            }
+        }
+        offlineRetryButton = retryBtn
+        overlay.addView(retryBtn, LinearLayout.LayoutParams(-2, -2))
+        updateOfflineOverlayTheme()
+        return overlay
+    }
+
+    private fun updateOfflineOverlayTheme() {
+        val bg = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
+        val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
+        val onVariant = themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint)
+        val primary = themedColor(com.google.android.material.R.attr.colorPrimary, R.color.zero_accent)
+        val onPrimary = themedColor(com.google.android.material.R.attr.colorOnPrimary, android.R.color.white)
+        offlineErrorOverlay?.setBackgroundColor(bg)
+        offlineIconView?.imageTintList = android.content.res.ColorStateList.valueOf(onVariant)
+        offlineTitleView?.setTextColor(onSurface)
+        offlineSubtitleView?.setTextColor(onVariant)
+        offlineCodeView?.setTextColor(onVariant)
+        offlineRetryButton?.backgroundTintList = android.content.res.ColorStateList.valueOf(primary)
+        offlineRetryButton?.setTextColor(onPrimary)
+    }
+
+    private fun syncOfflineErrorOverlay() {
+        val overlay = offlineErrorOverlay ?: return
+        if (!::browser.isInitialized || browser in homeTabs) {
+            overlay.visibility = View.GONE
+            return
+        }
+        val errorState = offlineErrorByTab[browser]
+        if (errorState == null) {
+            overlay.visibility = View.GONE
+            return
+        }
+        val online = isDeviceOnline()
+        val errorLabel = when (errorState.second) {
+            org.wpewebkit.wpeview.WPEResourceError.ERROR_HOST_LOOKUP ->
+                if (online) "ERR_NAME_NOT_RESOLVED" else "ERR_INTERNET_DISCONNECTED"
+            org.wpewebkit.wpeview.WPEResourceError.ERROR_TIMEOUT -> "ERR_CONNECTION_TIMED_OUT"
+            org.wpewebkit.wpeview.WPEResourceError.ERROR_CONNECT ->
+                if (online) "ERR_CONNECTION_REFUSED" else "ERR_INTERNET_DISCONNECTED"
+            org.wpewebkit.wpeview.WPEResourceError.ERROR_REDIRECT_LOOP -> "ERR_TOO_MANY_REDIRECTS"
+            else -> if (online) "ERR_CONNECTION_FAILED" else "ERR_INTERNET_DISCONNECTED"
+        }
+        offlineTitleView?.text = if (online) "This site can't be reached" else "No internet connection"
+        offlineSubtitleView?.text = if (online) {
+            "The webpage couldn't be loaded. Check the web address or try again."
+        } else {
+            "Check your Wi-Fi or mobile data connection, or turn off Airplane mode."
+        }
+        offlineCodeView?.text = errorLabel
+        overlay.visibility = View.VISIBLE
+        overlay.bringToFront()
     }
 
     private fun updateLoadingUi() {
@@ -4482,15 +5188,133 @@ class MainActivity : AppCompatActivity() {
 
         pageProgress.visibility = if (isLoading) View.VISIBLE else View.GONE
         if (!isLoading) pageProgress.progress = 0
+        updateRightAddressButton()
+    }
+
+    private fun updateRightAddressButton() {
+        if (!::reloadButton.isInitialized || !::addressBar.isInitialized || !::browser.isInitialized) return
+        val focused = addressBar.hasFocus()
+        if (focused) {
+            val hasText = addressBar.text.isNotEmpty()
+            reloadButton.setImageResource(R.drawable.ic_browser_stop)
+            reloadButton.contentDescription = "Clear address"
+            reloadButton.isEnabled = hasText
+            reloadButton.alpha = if (hasText) 1f else 0.3f
+            return
+        }
+        reloadButton.alpha = 1f
+        val pageVisible = browser.visibility == View.VISIBLE && browser !in homeTabs
+        val isLoading = pageVisible && browser in loadingTabs
         reloadButton.setImageResource(if (isLoading) R.drawable.ic_browser_stop else R.drawable.ic_browser_reload)
         reloadButton.contentDescription = if (isLoading) "Stop loading" else "Reload page"
         reloadButton.isEnabled = pageVisible
     }
 
+    private fun showPageMenu(anchor: View) {
+        val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
+        val surface = themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface)
+
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(8.dp, 8.dp, 8.dp, 8.dp)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 18.dp.toFloat()
+                setColor(surface)
+            }
+        }
+        val popup = PopupWindow(menu, 240.dp, -2, true).apply {
+            elevation = 12.dp.toFloat()
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT))
+            isOutsideTouchable = true
+        }
+        val desktopEnabled = prefs.getBoolean("desktop_site", false)
+        val actions: List<Triple<Int, String, () -> Unit>> = listOf(
+            Triple(R.drawable.ic_nav_bookmark_add, "Add bookmark") { addBookmark() },
+            Triple(R.drawable.ic_settings_zoom, "Page zoom") { showPageZoom() },
+            Triple(
+                R.drawable.ic_menu_desktop,
+                if (desktopEnabled) "Request mobile site" else "Request desktop site"
+            ) {
+                val next = !desktopEnabled
+                prefs.edit().putBoolean("desktop_site", next).apply()
+                tabs.forEach { tab -> applyDesktopSite(tab, next) }
+                tabs.getOrNull(activeTabIndex)?.reload()
+            },
+            Triple(R.drawable.ic_menu_find, "Find in page") { showFindInPage() },
+            Triple(R.drawable.ic_security_lock, "Connection security") { showConnectionSecurityDetails() },
+            Triple(R.drawable.ic_menu_shield, "Protection dashboard") { showPrivacyDashboard() },
+            Triple(R.drawable.ic_download_share, "Share page") {
+                val url = if (browser in homeTabs) "" else browser.url.orEmpty()
+                if (url.isNotBlank() && url != "about:blank") {
+                    val share = android.content.Intent(android.content.Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(android.content.Intent.EXTRA_TEXT, url)
+                    }
+                    startActivity(android.content.Intent.createChooser(share, "Share page"))
+                } else {
+                    Toast.makeText(this, "Open a website to share", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+        actions.forEach { (iconRes, label, action) ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                minimumHeight = 46.dp
+                setPadding(12.dp, 8.dp, 12.dp, 8.dp)
+                isClickable = true
+                isFocusable = true
+                setBackgroundResource(android.R.drawable.list_selector_background)
+                setOnClickListener {
+                    popup.dismiss()
+                    action()
+                }
+            }
+            val icon = ImageView(this).apply {
+                setImageResource(iconRes)
+                imageTintList = android.content.res.ColorStateList.valueOf(onSurface)
+                scaleType = ImageView.ScaleType.FIT_CENTER
+            }
+            row.addView(icon, LinearLayout.LayoutParams(20.dp, 20.dp).apply {
+                marginEnd = 12.dp
+            })
+            val text = TextView(this).apply {
+                this.text = label
+                textSize = 14f
+                setTextColor(onSurface)
+            }
+            row.addView(text, LinearLayout.LayoutParams(0, -2, 1f))
+            menu.addView(row)
+        }
+        if (isBottomAddressBar()) {
+            menu.measure(
+                View.MeasureSpec.makeMeasureSpec(240.dp, View.MeasureSpec.EXACTLY),
+                View.MeasureSpec.makeMeasureSpec(0, View.MeasureSpec.UNSPECIFIED)
+            )
+            val loc = IntArray(2)
+            anchor.getLocationInWindow(loc)
+            val yAbove = (loc[1] - menu.measuredHeight - 8.dp).coerceAtLeast(8.dp)
+            popup.showAtLocation(anchor, Gravity.NO_GRAVITY, loc[0], yAbove)
+        } else {
+            popup.showAsDropDown(anchor, 0, 8.dp)
+        }
+    }
+
     private fun updateAddressBarStartPadding() {
         if (!::addressBar.isInitialized || !::securityIndicator.isInitialized) return
-        val startPadding = if (securityIndicator.visibility == View.VISIBLE) 4.dp else 14.dp
-        addressBar.setPadding(startPadding, 0, 8.dp, 0)
+        val focused = addressBar.hasFocus()
+        val startPadding = when {
+            focused -> 12.dp
+            securityIndicator.visibility == View.VISIBLE -> 2.dp
+            else -> 8.dp
+        }
+        val endPadding = when {
+            focused -> 4.dp
+            securityIndicator.visibility == View.VISIBLE -> 4.dp
+            else -> 8.dp
+        }
+        addressBar.setPadding(startPadding, 0, endPadding, 0)
     }
 
     private fun setSecurityIndicatorGone() {
@@ -4545,6 +5369,200 @@ class MainActivity : AppCompatActivity() {
         }, 60L)
     }
 
+    private fun isBottomAddressBar(overridePos: String? = null): Boolean {
+        val pos = overridePos ?: getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getString("address_bar_position", "bottom")
+        return pos != "top"
+    }
+
+    private fun applyAddressBarPosition(overridePos: String? = null) {
+        if (!::rootContainer.isInitialized || !::toolbar.isInitialized ||
+            !::pageProgress.isInitialized || !::contentFrame.isInitialized ||
+            !::navigationBar.isInitialized
+        ) return
+        val bottom = isBottomAddressBar(overridePos)
+        bottomNavRevealed = false
+        setToolbarCompact(false)
+        rootContainer.removeView(toolbar)
+        rootContainer.removeView(pageProgress)
+        rootContainer.removeView(contentFrame)
+        rootContainer.removeView(navigationBar)
+        contentFrame.removeView(toolbar)
+        contentFrame.removeView(pageProgress)
+
+        val bg = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
+        if (bottom) {
+            rootContainer.addView(
+                contentFrame,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+            rootContainer.addView(
+                navigationBar,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 46.dp)
+            )
+            contentFrame.addView(
+                pageProgress,
+                FrameLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2.dp).apply {
+                    gravity = Gravity.BOTTOM
+                }
+            )
+            contentFrame.addView(
+                toolbar,
+                FrameLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    gravity = Gravity.BOTTOM
+                }
+            )
+            toolbar.setBackgroundColor(android.graphics.Color.TRANSPARENT)
+            toolbar.gravity = Gravity.CENTER_VERTICAL
+            addressBarContainer.elevation = 0f
+            addressBarContainer.alpha = 1f
+            searchBarShape.shadowCompatibilityMode =
+                com.google.android.material.shape.MaterialShapeDrawable.SHADOW_COMPAT_MODE_NEVER
+            syncBottomChromeStyle(animate = false)
+        } else {
+            rootContainer.addView(
+                toolbar,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            )
+            rootContainer.addView(
+                pageProgress,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 2.dp)
+            )
+            rootContainer.addView(
+                contentFrame,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
+            )
+            rootContainer.addView(
+                navigationBar,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 46.dp)
+            )
+            toolbar.setBackgroundColor(bg)
+            toolbar.gravity = Gravity.CENTER_VERTICAL
+            toolbar.setPadding(12.dp, 8.dp, 12.dp, 8.dp)
+            searchBarShape.shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                .setAllCornerSizes(22.dp.toFloat())
+                .build()
+            addressBarContainer.layoutParams = LinearLayout.LayoutParams(0, 44.dp, 1f)
+            addressBarContainer.elevation = 0f
+            addressBarContainer.alpha = 1f
+            addressBar.textSize = 15f
+        }
+        if (::shortcutsContainer.isInitialized) {
+            refreshHomeShortcuts()
+        }
+        if (::browser.isInitialized) {
+            val onHome = browser in homeTabs
+            setTopToolbarVisible(visible = bottom || !onHome, animate = false)
+            if (::pageMenuButton.isInitialized && ::reloadButton.isInitialized) {
+                pageMenuButton.visibility = if (onHome || addressBar.hasFocus()) View.GONE else View.VISIBLE
+                reloadButton.visibility = if (onHome) View.GONE else View.VISIBLE
+            }
+        }
+        syncBottomChromeStyle(animate = false)
+    }
+
+    private fun beginSmoothBarTransition() {
+        if (!::rootContainer.isInitialized || !rootContainer.isLaidOut) return
+        val transition = android.transition.TransitionSet().apply {
+            ordering = android.transition.TransitionSet.ORDERING_TOGETHER
+            addTransition(android.transition.ChangeBounds().setDuration(240L))
+            addTransition(android.transition.Fade(android.transition.Fade.IN).setDuration(200L))
+            addTransition(android.transition.Fade(android.transition.Fade.OUT).setDuration(150L))
+            interpolator = android.view.animation.DecelerateInterpolator(2.0f)
+        }
+        android.transition.TransitionManager.beginDelayedTransition(rootContainer, transition)
+    }
+
+    private fun syncNavigationBarVisibility(animate: Boolean = false) {
+        if (!::navigationBar.isInitialized) return
+        val hideForFullscreen = fullscreenView != null
+        val hideForKeyboard = keyboardVisible
+        val hideForBottomUnrevealed = isBottomAddressBar() && !bottomNavRevealed
+        val nextVisibility = if (hideForFullscreen || hideForKeyboard || hideForBottomUnrevealed || toolbarCompact) {
+            View.GONE
+        } else {
+            View.VISIBLE
+        }
+        if (navigationBar.visibility == nextVisibility) return
+        if (animate) beginSmoothBarTransition()
+        navigationBar.visibility = nextVisibility
+    }
+
+    private fun syncBottomChromeStyle(animate: Boolean = false) {
+        if (!::toolbar.isInitialized || !::addressBarContainer.isInitialized || !::navigationBar.isInitialized) return
+        if (animate) beginSmoothBarTransition()
+        syncNavigationBarVisibility(animate = false)
+        if (!isBottomAddressBar()) {
+            toolbar.gravity = Gravity.CENTER_VERTICAL
+            toolbar.setPadding(12.dp, 8.dp, 12.dp, 8.dp)
+            addressBarContainer.layoutParams = LinearLayout.LayoutParams(0, 44.dp, 1f)
+            addressBarContainer.elevation = 0f
+            addressBar.textSize = 15f
+            searchBarShape.shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                .setAllCornerSizes(22.dp.toFloat())
+                .build()
+            return
+        }
+        addressBarContainer.elevation = 0f
+        if (toolbarCompact) return
+        val onHome = ::browser.isInitialized && browser in homeTabs
+        val focused = ::addressBar.isInitialized && addressBar.hasFocus()
+        val navVisible = navigationBar.visibility == View.VISIBLE
+        toolbar.gravity = Gravity.CENTER_VERTICAL
+        if (onHome && !focused) {
+            val bottomPad = if (navVisible) 12.dp else 20.dp
+            toolbar.setPadding(28.dp, 8.dp, 28.dp, bottomPad)
+            addressBarContainer.layoutParams = LinearLayout.LayoutParams(0, 56.dp, 1f)
+            addressBar.textSize = 15.5f
+            searchBarShape.shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                .setAllCornerSizes(28.dp.toFloat())
+                .build()
+        } else {
+            val bottomPad = if (navVisible && !keyboardVisible) 12.dp else 8.dp
+            toolbar.setPadding(14.dp, 8.dp, 14.dp, bottomPad)
+            addressBarContainer.layoutParams = LinearLayout.LayoutParams(0, 50.dp, 1f)
+            addressBar.textSize = 15.5f
+            searchBarShape.shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                .setAllCornerSizes(25.dp.toFloat())
+                .build()
+        }
+    }
+
+    private fun setToolbarCompact(compact: Boolean) {
+        if (!::toolbar.isInitialized || !::addressBarContainer.isInitialized || !::navigationBar.isInitialized) return
+        val allowCompact = compact && isBottomAddressBar() &&
+            ::browser.isInitialized && browser !in homeTabs && !addressBar.hasFocus()
+        if (toolbarCompact == allowCompact) return
+        beginSmoothBarTransition()
+        toolbarCompact = allowCompact
+
+        if (allowCompact) {
+            syncNavigationBarVisibility(animate = false)
+            if (::pageMenuButton.isInitialized) pageMenuButton.visibility = View.GONE
+            if (::reloadButton.isInitialized) reloadButton.visibility = View.GONE
+            toolbar.gravity = Gravity.CENTER
+            toolbar.setPadding(14.dp, 4.dp, 14.dp, 10.dp)
+            addressBarContainer.layoutParams = LinearLayout.LayoutParams(236.dp, 38.dp)
+            addressBarContainer.elevation = 0f
+            addressBar.textSize = 13f
+            searchBarShape.shapeAppearanceModel = com.google.android.material.shape.ShapeAppearanceModel.builder()
+                .setAllCornerSizes(19.dp.toFloat())
+                .build()
+        } else {
+            val onHome = ::browser.isInitialized && browser in homeTabs
+            if (::pageMenuButton.isInitialized) {
+                pageMenuButton.visibility = if (onHome || addressBar.hasFocus()) View.GONE else View.VISIBLE
+            }
+            if (::reloadButton.isInitialized) {
+                reloadButton.visibility = if (onHome) View.GONE else View.VISIBLE
+            }
+            syncBottomChromeStyle(animate = false)
+        }
+    }
+
     private fun setTopToolbarVisible(visible: Boolean, animate: Boolean) {
         if (!::toolbar.isInitialized) return
         val shouldShow = visible && fullscreenView == null
@@ -4555,7 +5573,8 @@ class MainActivity : AppCompatActivity() {
             val alreadyVisible = toolbar.visibility == View.VISIBLE && toolbar.alpha >= 0.99f && toolbar.translationY == 0f
             if (alreadyVisible) return
             if (animate) {
-                val startOffset = -(toolbar.height.takeIf { it > 0 } ?: 68.dp).toFloat()
+                val offsetMag = (toolbar.height.takeIf { it > 0 } ?: 68.dp).toFloat()
+                val startOffset = if (isBottomAddressBar()) offsetMag else -offsetMag
                 if (toolbar.visibility != View.VISIBLE) {
                     toolbar.alpha = 0f
                     toolbar.translationY = startOffset
@@ -4625,6 +5644,45 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun attachDoubleTapDismiss(
+        target: View,
+        isActive: () -> Boolean,
+        onDismiss: () -> Unit
+    ) {
+        var doubleTapDismissed = false
+        val detector = android.view.GestureDetector(
+            this,
+            object : android.view.GestureDetector.SimpleOnGestureListener() {
+                override fun onDoubleTap(e: android.view.MotionEvent): Boolean {
+                    if (isActive()) {
+                        doubleTapDismissed = true
+                        onDismiss()
+                        return true
+                    }
+                    return false
+                }
+            }
+        )
+        target.setOnTouchListener { _, event ->
+            if (event.actionMasked == android.view.MotionEvent.ACTION_DOWN) {
+                doubleTapDismissed = false
+            }
+            if (isActive() || doubleTapDismissed) {
+                detector.onTouchEvent(event)
+            }
+            if (doubleTapDismissed) {
+                if (event.actionMasked == android.view.MotionEvent.ACTION_UP ||
+                    event.actionMasked == android.view.MotionEvent.ACTION_CANCEL
+                ) {
+                    doubleTapDismissed = false
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
+
     private fun dismissSettingsIfOpen() {
         activeSettingsDialog?.let { dialog ->
             if (dialog.isShowing) {
@@ -4649,7 +5707,9 @@ class MainActivity : AppCompatActivity() {
     private fun updateSecurityIndicator(view: WebView, url: String) {
         if (!::securityIndicator.isInitialized || view !== browser) return
 
-        if (view in homeTabs || url.isBlank() || url.equals("about:blank", ignoreCase = true)) {
+        if (view in homeTabs || url.isBlank() || url.equals("about:blank", ignoreCase = true) ||
+            (::addressBar.isInitialized && addressBar.hasFocus())
+        ) {
             setSecurityIndicatorGone()
             return
         }
@@ -4722,22 +5782,303 @@ class MainActivity : AppCompatActivity() {
                 "No website security information is available for this page."
         }
         val host = runCatching { android.net.Uri.parse(url).host }.getOrNull()
-        android.app.AlertDialog.Builder(this)
+        val shieldHost = SiteShieldPolicy.normalizeHost(url)
+        val cert = runCatching { browser.getCertificate() }.getOrNull()
+        val builder = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle(host ?: "Connection security")
             .setMessage(message)
             .setPositiveButton("OK", null)
+        if (shieldHost != null) {
+            builder.setNegativeButton("Site shields") { _, _ ->
+                showSiteShieldDialog(browser, shieldHost)
+            }
+        }
+        if (cert != null) {
+            builder.setNeutralButton("View certificate") { _, _ ->
+                showCertificateDetailsDialog(cert)
+            }
+        }
+        builder.show()
+    }
+
+    private fun showSiteShieldDialog(targetTab: WebView, host: String) {
+        val globalPrefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        val shieldPrefs = getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE)
+        var current = SiteShieldPolicy.loadOverride(shieldPrefs, "https://$host") ?: SiteShieldOverride()
+
+        val globalAdblock = globalPrefs.getBoolean("adblock_enabled", true)
+        val globalFp = globalPrefs.getBoolean("fingerprinting_reduction_enabled", true)
+        val globalHttps = globalPrefs.getBoolean("https_first_enabled", true)
+        val globalWebRtc = WebRtcPrivacyPolicy.normalizeMode(
+            globalPrefs.getString("webrtc_policy", null),
+            globalPrefs.getBoolean("block_webrtc_enabled", true)
+        )
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20.dp, 12.dp, 20.dp, 4.dp)
+        }
+        val shieldsUpSwitch = com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
+            text = "Shields up for $host"
+            isChecked = current.shieldsUp
+        }
+        val adblockBox = android.widget.CheckBox(this).apply {
+            text = "Block ads & trackers"
+            isChecked = SiteShieldPolicy.effectiveAdblock(globalAdblock, current)
+            isEnabled = current.shieldsUp
+        }
+        val fpBox = android.widget.CheckBox(this).apply {
+            text = "Reduce fingerprinting"
+            isChecked = SiteShieldPolicy.effectiveFingerprinting(globalFp, current)
+            isEnabled = current.shieldsUp
+        }
+        val httpsBox = android.widget.CheckBox(this).apply {
+            text = "HTTPS-first upgrade"
+            isChecked = SiteShieldPolicy.effectiveHttpsFirst(globalHttps, current)
+            isEnabled = current.shieldsUp
+        }
+        val webRtcBox = android.widget.CheckBox(this).apply {
+            text = "Protect WebRTC IP"
+            isChecked = SiteShieldPolicy.effectiveWebRtcMode(globalWebRtc, current) != WebRtcPrivacyPolicy.MODE_ALLOW
+            isEnabled = current.shieldsUp
+        }
+
+        shieldsUpSwitch.setOnCheckedChangeListener { _, isChecked ->
+            adblockBox.isEnabled = isChecked
+            fpBox.isEnabled = isChecked
+            httpsBox.isEnabled = isChecked
+            webRtcBox.isEnabled = isChecked
+        }
+
+        container.addView(shieldsUpSwitch)
+        container.addView(adblockBox)
+        container.addView(fpBox)
+        container.addView(httpsBox)
+        container.addView(webRtcBox)
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle("Site shields · $host")
+            .setView(container)
+            .setNeutralButton("Reset to default") { _, _ ->
+                SiteShieldPolicy.saveOverride(shieldPrefs, host, null)
+                applyAdblockPolicyToTab(targetTab, targetTab.url)
+                applyPrivacyScript(targetTab, targetTab.url)
+                if (targetTab in tabs) targetTab.reload()
+            }
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Apply & reload") { _, _ ->
+                val updated = if (!shieldsUpSwitch.isChecked) {
+                    SiteShieldOverride(shieldsUp = false)
+                } else {
+                    SiteShieldOverride(
+                        shieldsUp = true,
+                        adblockEnabled = adblockBox.isChecked.takeIf { it != globalAdblock },
+                        fingerprintingReductionEnabled = fpBox.isChecked.takeIf { it != globalFp },
+                        httpsFirstEnabled = httpsBox.isChecked.takeIf { it != globalHttps },
+                        webRtcMode = if (webRtcBox.isChecked) {
+                            if (globalWebRtc == WebRtcPrivacyPolicy.MODE_ALLOW) WebRtcPrivacyPolicy.MODE_MASK_IP else null
+                        } else {
+                            WebRtcPrivacyPolicy.MODE_ALLOW.takeIf { globalWebRtc != WebRtcPrivacyPolicy.MODE_ALLOW }
+                        }
+                    )
+                }
+                SiteShieldPolicy.saveOverride(shieldPrefs, host, updated)
+                applyAdblockPolicyToTab(targetTab, targetTab.url)
+                applyPrivacyScript(targetTab, targetTab.url)
+                if (targetTab in tabs) targetTab.reload()
+            }
             .show()
+    }
+
+    private fun showCertificateDetailsDialog(cert: android.net.http.SslCertificate) {
+        val dateFormat = java.text.DateFormat.getDateTimeInstance(
+            java.text.DateFormat.MEDIUM,
+            java.text.DateFormat.SHORT
+        )
+        val fingerprint = runCatching {
+            val x509 = cert.x509Certificate ?: return@runCatching null
+            val digest = java.security.MessageDigest.getInstance("SHA-256").digest(x509.encoded)
+            digest.joinToString(":") { "%02X".format(it) }
+        }.getOrNull()
+
+        val details = buildString {
+            appendLine("Issued to:")
+            appendLine("  CN: ${cert.issuedTo.cName.ifBlank { "—" }}")
+            if (cert.issuedTo.oName.isNotBlank()) appendLine("  Org: ${cert.issuedTo.oName}")
+            appendLine()
+            appendLine("Issued by:")
+            appendLine("  CN: ${cert.issuedBy.cName.ifBlank { "—" }}")
+            if (cert.issuedBy.oName.isNotBlank()) appendLine("  Org: ${cert.issuedBy.oName}")
+            appendLine()
+            appendLine("Validity:")
+            appendLine("  From: ${cert.validNotBeforeDate?.let(dateFormat::format) ?: "—"}")
+            appendLine("  Until: ${cert.validNotAfterDate?.let(dateFormat::format) ?: "—"}")
+            if (!fingerprint.isNullOrBlank()) {
+                appendLine()
+                appendLine("SHA-256 fingerprint:")
+                append(fingerprint)
+            }
+        }
+
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle("TLS Certificate")
+            .setMessage(details)
+            .setPositiveButton("Close", null)
+            .show()
+    }
+
+    private fun updateWindowSecureFlag() {
+        val isPrivateActive = ::browser.isInitialized && browser in privateTabs
+        if (isPrivateActive || isAppLocked) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    private fun showSslErrorInterstitial(view: WebView, failingUrl: String) {
+        if (view !in tabs || view !== browser || isFinishing || isDestroyed) return
+        val host = BrowserUrlResolver.formatDisplayHost(failingUrl).ifBlank { "this site" }
+        val tlsFlags = runCatching { view.getTLSStatus() }.getOrDefault(0) and 0xFFFF
+        val reasons = buildList {
+            if ((tlsFlags and 1) != 0) add("Certificate authority is not trusted")
+            if ((tlsFlags and 2) != 0) add("Certificate hostname does not match $host")
+            if ((tlsFlags and 4) != 0) add("Certificate is not yet valid")
+            if ((tlsFlags and 8) != 0) add("Certificate has expired")
+            if ((tlsFlags and 16) != 0) add("Certificate has been revoked")
+            if ((tlsFlags and 32) != 0) add("Certificate uses an insecure algorithm")
+        }
+        val reasonText = if (reasons.isNotEmpty()) {
+            "\n\nDetails:\n• " + reasons.joinToString("\n• ")
+        } else {
+            ""
+        }
+
+        activeSslErrorDialog?.dismiss()
+        activeSslErrorDialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle("Your connection is not private")
+            .setMessage(
+                "Zero Browser blocked the connection to $host because its security certificate could not be verified.$reasonText"
+            )
+            .setCancelable(false)
+            .setPositiveButton("Go back") { _, _ ->
+                if (view in tabs) {
+                    if (view.canGoBack()) view.goBack() else if (view === browser) showHome()
+                }
+            }
+            .setNegativeButton("Retry") { _, _ ->
+                if (view in tabs && failingUrl.isNotBlank()) {
+                    view.loadUrl(failingUrl)
+                }
+            }
+            .setOnDismissListener { activeSslErrorDialog = null }
+            .show()
+    }
+
+    private fun showHttpAuthDialog(
+        view: WebView,
+        handler: WebViewClient.HttpAuthHandler,
+        host: String,
+        realm: String
+    ) {
+        val noLearn = view in privateTabs || getSharedPreferences(
+            "zero_browser_settings", MODE_PRIVATE
+        ).getBoolean("block_personalized_learning", true)
+        val userInput = EditText(this).apply {
+            hint = "Username"
+            setSingleLine(true)
+            if (noLearn) imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        val passInput = EditText(this).apply {
+            hint = "Password"
+            setSingleLine(true)
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_VARIATION_PASSWORD
+            if (noLearn) imeOptions = imeOptions or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
+        }
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(20.dp, 8.dp, 20.dp, 4.dp)
+            if (realm.isNotBlank()) {
+                addView(TextView(this@MainActivity).apply {
+                    text = "Realm: $realm"
+                    textSize = 13f
+                    setPadding(0, 0, 0, 8.dp)
+                })
+            }
+            addView(userInput)
+            addView(passInput)
+        }
+        val displayHost = BrowserUrlResolver.sanitizeDisplayHost(host).ifBlank { host }
+        val dialog = com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle("Sign in to $displayHost")
+            .setView(container)
+            .setPositiveButton("Sign in") { _, _ ->
+                pendingHttpAuthDialogs.remove(handler)
+                handler.proceed(userInput.text.toString(), passInput.text.toString())
+            }
+            .setNegativeButton("Cancel") { _, _ ->
+                pendingHttpAuthDialogs.remove(handler)
+                handler.cancel()
+            }
+            .setOnCancelListener {
+                pendingHttpAuthDialogs.remove(handler)
+                handler.cancel()
+            }
+            .create()
+        pendingHttpAuthDialogs[handler] = dialog
+        dialog.show()
+    }
+
+    private fun showSafeBrowsingWarning(view: WebView, unsafeUrl: String) {
+        if (view !in tabs || isFinishing || isDestroyed) return
+        val host = BrowserUrlResolver.formatDisplayHost(unsafeUrl).ifBlank { "this site" }
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+            .setTitle("Dangerous site ahead")
+            .setMessage(
+                "Zero Browser flagged $host as a potential phishing or deceptive site. " +
+                    "Attackers may try to trick you into revealing passwords or financial info."
+            )
+            .setPositiveButton("Go back") { _, _ ->
+                if (view in tabs && view === browser) {
+                    if (view.canGoBack()) view.goBack() else showHome()
+                }
+            }
+            .setNegativeButton("Visit anyway") { _, _ ->
+                val rawHost = runCatching { android.net.Uri.parse(unsafeUrl).host?.lowercase()?.trimEnd('.') }.getOrNull()
+                if (!rawHost.isNullOrBlank()) {
+                    safeBrowsingBypassedHosts.add(rawHost)
+                }
+                if (view in tabs) {
+                    view.loadUrl(unsafeUrl)
+                }
+            }
+            .show()
+    }
+
+    private fun getPrivateDnsStatusSummary(): String {
+        val cm = getSystemService(android.net.ConnectivityManager::class.java)
+            ?: return "Status unavailable · Tap to open Android Network settings"
+        val linkProps = runCatching { cm.getLinkProperties(cm.activeNetwork) }.getOrNull()
+        return when {
+            linkProps == null -> "No active network · Tap to configure Android Private DNS"
+            linkProps.isPrivateDnsActive && !linkProps.privateDnsServerName.isNullOrBlank() ->
+                "Active (${linkProps.privateDnsServerName}) · Tap to configure"
+            linkProps.isPrivateDnsActive ->
+                "Active (Automatic DoT) · Tap to configure"
+            else ->
+                "Off · Tap to enable Private DNS (DNS-over-TLS) in Android Settings"
+        }
     }
 
 
     private fun updateNavigationButtons() {
         if (!::navigationBar.isInitialized || !::browser.isInitialized) return
-        val isShowingWebsite = browser !in homeTabs &&
-            browser.url?.let { it.startsWith("http://") || it.startsWith("https://") } == true
-        navigationBar.menu.findItem(navBookmarkAddId)?.isEnabled = isShowingWebsite
-        navigationBar.menu.findItem(navHomeId)?.isChecked = browser in homeTabs
-        navigationBar.menu.findItem(navHomeId)?.isEnabled = true
+        val onWebPage = browser !in homeTabs
+        navigationBar.menu.findItem(navHistoryId)?.isEnabled = true
         navigationBar.menu.findItem(navNewTabId)?.isEnabled = true
+        navigationBar.menu.findItem(navHomeId)?.isChecked = !onWebPage
+        navigationBar.menu.findItem(navHomeId)?.isEnabled = true
         updateTabButton()
     }
 
@@ -4752,8 +6093,9 @@ class MainActivity : AppCompatActivity() {
         val rect = android.graphics.RectF(inset, inset, sizePx - inset, sizePx - inset)
         val corner = 3.2f * density
 
+        val iconInk = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
         val boxPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.WHITE
+            color = iconInk
             style = android.graphics.Paint.Style.STROKE
             this.strokeWidth = strokeWidth
         }
@@ -4766,7 +6108,7 @@ class MainActivity : AppCompatActivity() {
             else -> 11.5f
         }
         val textPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-            color = android.graphics.Color.WHITE
+            color = iconInk
             textAlign = android.graphics.Paint.Align.CENTER
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             textSize = textSizeDp * density
@@ -4796,9 +6138,9 @@ class MainActivity : AppCompatActivity() {
     private fun animateNavigationItem(itemId: Int) {
         if (!::navigationBar.isInitialized) return
         val itemIndex = when (itemId) {
-            navHomeId -> 0
-            navBookmarkAddId -> 1
-            navNewTabId -> 2
+            navHistoryId -> 0
+            navNewTabId -> 1
+            navHomeId -> 2
             navTabsId -> 3
             navMenuId -> 4
             else -> return
@@ -4940,26 +6282,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(16.dp, 12.dp, 16.dp, 12.dp)
         }
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            setPadding(0, 0, 0, 0)
-            cornerRadius = 24.dp
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(container)
-            contentDescription = "Back"
-            setOnClickListener { dialog.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back"
+        ) { dialog.dismiss() }
         header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
         val heading = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -5154,7 +6481,7 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Tab reopened", Toast.LENGTH_SHORT).show()
                 }
                 card.setOnLongClickListener {
-                    android.app.AlertDialog.Builder(this)
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                         .setTitle("Remove closed tab?")
                         .setMessage(entry.first)
                         .setNegativeButton("Cancel", null)
@@ -5181,7 +6508,7 @@ class MainActivity : AppCompatActivity() {
         })
         clearButton.setOnClickListener {
             if (entries.isEmpty()) return@setOnClickListener
-            android.app.AlertDialog.Builder(this)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                 .setTitle("Clear recently closed tabs?")
                 .setMessage("This will remove all saved closed tabs.")
                 .setNegativeButton("Cancel", null)
@@ -5440,26 +6767,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(4.dp, 4.dp, 4.dp, 10.dp)
         }
 
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            setPadding(0, 0, 0, 0)
-            cornerRadius = 24.dp
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(surfaceContainerHigh)
-            contentDescription = "Back to web"
-            setOnClickListener { dialog.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back to web"
+        ) { dialog.dismiss() }
         header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
 
         val headerTitle = TextView(this).apply {
@@ -5480,7 +6792,7 @@ class MainActivity : AppCompatActivity() {
             isFocusable = true
             setOnClickListener {
                 dialog.dismiss()
-                android.app.AlertDialog.Builder(this@MainActivity)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                     .setTitle("Clear all tabs?")
                     .setMessage("Close all ${tabs.size} tabs and start with a fresh tab?")
                     .setNegativeButton("Cancel", null)
@@ -5845,7 +7157,7 @@ class MainActivity : AppCompatActivity() {
                         "Close Tabs to the Right",
                         "Cancel"
                     )
-                    android.app.AlertDialog.Builder(this@MainActivity)
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                         .setTitle(
                             tab.title.takeIf { it.isNotBlank() }
                                 ?: if (isPrivate) "Private Tab" else "Tab"
@@ -6025,7 +7337,6 @@ class MainActivity : AppCompatActivity() {
             Triple("duckduckgo", "DuckDuckGo", "Private search with tracker blocking"),
             Triple("bing", "Microsoft Bing", "Microsoft web search"),
             Triple("wikipedia", "Wikipedia", "Search the free encyclopedia"),
-            Triple("youtube", "YouTube", "Search videos on YouTube"),
             Triple("yahoo", "Yahoo", "Yahoo web search")
         )
         val background = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
@@ -6055,26 +7366,11 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER_VERTICAL
             setPadding(16.dp, 12.dp, 16.dp, 12.dp)
         }
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            cornerRadius = 24.dp
-            setPadding(0, 0, 0, 0)
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(surface)
-            contentDescription = "Back to settings"
-            setOnClickListener { dialog.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back to settings"
+        ) { dialog.dismiss() }
         val titleBlock = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(14.dp, 0, 0, 0)
@@ -6114,7 +7410,6 @@ class MainActivity : AppCompatActivity() {
                 setBackground(android.graphics.drawable.GradientDrawable().apply {
                     cornerRadius = 18.dp.toFloat()
                     setColor(if (selected) themedColor(com.google.android.material.R.attr.colorSecondaryContainer, R.color.zero_surface) else surface)
-                    setStroke(if (selected) 2.dp else 1.dp, if (selected) primary else outline)
                 })
             }
             val icon = ImageView(this).apply {
@@ -6125,7 +7420,6 @@ class MainActivity : AppCompatActivity() {
                     "brave" -> R.drawable.engine_brave_vector
                     "bing" -> R.drawable.engine_bing_vector
                     "yahoo" -> R.drawable.engine_yahoo_vector
-                    "youtube" -> R.drawable.engine_youtube_vector
                     "wikipedia" -> R.drawable.engine_wikipedia_vector
                     else -> 0
                 }
@@ -6191,111 +7485,95 @@ class MainActivity : AppCompatActivity() {
         dialog.window?.setLayout(-1, -1)
     }
 
-    private fun showSettings() {
-        if (activeSettingsDialog?.isShowing == true) return
-        settingsDialogOpen = true
-        val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
-        val dialog = android.app.Dialog(this)
-        activeSettingsDialog = dialog
-        val background = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
-        val surface = themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface)
-        val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
-        val onVariant = themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint)
-        val outline = themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_hint)
+    private inner class SettingsPageUi(
+        private val dialog: android.app.Dialog,
+        title: String,
+        subtitle: String
+    ) {
+        private val screenBackground = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
+        private val surface = themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface)
+        private val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
+        private val onVariant = themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint)
+        private val outline = themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_hint)
 
-        val screen = LinearLayout(this).apply {
+        val screen = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(background)
+            setBackgroundColor(screenBackground)
         }
-        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(screen) { v, insets ->
-            val systemBars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
-            v.setPadding(0, systemBars.top, 0, systemBars.bottom)
-            insets
-        }
-        val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(16.dp, 12.dp, 16.dp, 12.dp)
-            setBackgroundColor(surface)
-        }
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            cornerRadius = 24.dp
-            setPadding(0, 0, 0, 0)
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                themedColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.zero_surface)
-            )
-            contentDescription = "Close settings"
-            setOnClickListener { dialog.dismiss() }
-        }
-        val heading = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(14.dp, 0, 0, 0)
-        }
-        heading.addView(TextView(this).apply {
-            text = "Settings"
-            textSize = 22f
-            setTypeface(null, android.graphics.Typeface.BOLD)
-            setTextColor(onSurface)
-        })
-        heading.addView(TextView(this).apply {
-            text = "Browser preferences and protection"
-            textSize = 12f
-            setTextColor(onVariant)
-        })
-        header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
-        header.addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
-        screen.addView(header)
-
-        val scroll = android.widget.ScrollView(this)
-        val content = LinearLayout(this).apply {
+        val content = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(16.dp, 10.dp, 16.dp, 28.dp)
         }
-        scroll.addView(content)
-        screen.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+
+        init {
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(screen) { v, insets ->
+                val systemBars = insets.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars())
+                v.setPadding(0, systemBars.top, 0, systemBars.bottom)
+                insets
+            }
+            val header = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(16.dp, 12.dp, 16.dp, 12.dp)
+                setBackgroundColor(surface)
+            }
+            val back = createTransparentIconButton(
+                iconRes = R.drawable.ic_arrow_back,
+                tint = onSurface,
+                contentDescriptionText = "Back"
+            ) { dialog.dismiss() }
+            val heading = LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(14.dp, 0, 0, 0)
+            }
+            heading.addView(TextView(this@MainActivity).apply {
+                text = title
+                textSize = 22f
+                setTypeface(null, android.graphics.Typeface.BOLD)
+                setTextColor(onSurface)
+            })
+            heading.addView(TextView(this@MainActivity).apply {
+                text = subtitle
+                textSize = 12f
+                setTextColor(onVariant)
+            })
+            header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
+            header.addView(heading, LinearLayout.LayoutParams(0, -2, 1f))
+            screen.addView(header)
+
+            val scroll = android.widget.ScrollView(this@MainActivity)
+            scroll.addView(content)
+            screen.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+        }
+
+        private fun card(): LinearLayout = LinearLayout(this@MainActivity).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(16.dp, 14.dp, 16.dp, 14.dp)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 18.dp.toFloat()
+                setColor(surface)
+            }
+        }
 
         fun addSection(title: String, subtitle: String) {
-            val block = LinearLayout(this).apply {
+            val block = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(4.dp, 20.dp, 4.dp, 9.dp)
             }
-            block.addView(TextView(this).apply {
+            block.addView(TextView(this@MainActivity).apply {
                 text = title.uppercase()
                 textSize = 12f
                 letterSpacing = 0.08f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(themedColor(com.google.android.material.R.attr.colorPrimary, R.color.zero_accent))
             })
-            block.addView(TextView(this).apply {
+            block.addView(TextView(this@MainActivity).apply {
                 text = subtitle
                 textSize = 12f
                 setTextColor(onVariant)
                 setPadding(0, 3.dp, 0, 0)
             })
             content.addView(block)
-        }
-
-        fun card(): LinearLayout = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(16.dp, 14.dp, 16.dp, 14.dp)
-            setBackground(android.graphics.drawable.GradientDrawable().apply {
-                cornerRadius = 18.dp.toFloat()
-                setColor(surface)
-                setStroke(1.dp, outline)
-            })
         }
 
         fun addRow(iconRes: Int, title: String, description: String, action: () -> Unit): TextView {
@@ -6307,7 +7585,7 @@ class MainActivity : AppCompatActivity() {
                 isFocusable = true
                 setOnClickListener { action() }
             }
-            val iconView = ImageView(this).apply {
+            val iconView = ImageView(this@MainActivity).apply {
                 setImageResource(iconRes)
                 imageTintList = android.content.res.ColorStateList.valueOf(onSurface)
                 scaleType = ImageView.ScaleType.FIT_CENTER
@@ -6315,16 +7593,16 @@ class MainActivity : AppCompatActivity() {
             row.addView(iconView, LinearLayout.LayoutParams(24.dp, 24.dp).apply {
                 marginEnd = 14.dp
             })
-            val textCol = LinearLayout(this).apply {
+            val textCol = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
             }
-            textCol.addView(TextView(this).apply {
+            textCol.addView(TextView(this@MainActivity).apply {
                 text = title
                 textSize = 15f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(onSurface)
             })
-            val descriptionView = TextView(this).apply {
+            val descriptionView = TextView(this@MainActivity).apply {
                 text = description
                 textSize = 12f
                 setTextColor(onVariant)
@@ -6332,7 +7610,7 @@ class MainActivity : AppCompatActivity() {
             }
             textCol.addView(descriptionView)
             row.addView(textCol, LinearLayout.LayoutParams(0, -2, 1f))
-            val chevron = ImageView(this).apply {
+            val chevron = ImageView(this@MainActivity).apply {
                 setImageResource(R.drawable.ic_chevron_right)
                 imageTintList = android.content.res.ColorStateList.valueOf(onVariant)
                 scaleType = ImageView.ScaleType.FIT_CENTER
@@ -6350,13 +7628,13 @@ class MainActivity : AppCompatActivity() {
             description: String,
             checked: Boolean,
             onChanged: (Boolean) -> Unit
-        ) {
+        ): androidx.appcompat.widget.SwitchCompat {
             val row = card().apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
                 minimumHeight = 48.dp
             }
-            val iconView = ImageView(this).apply {
+            val iconView = ImageView(this@MainActivity).apply {
                 setImageResource(iconRes)
                 imageTintList = android.content.res.ColorStateList.valueOf(onSurface)
                 scaleType = ImageView.ScaleType.FIT_CENTER
@@ -6364,22 +7642,22 @@ class MainActivity : AppCompatActivity() {
             row.addView(iconView, LinearLayout.LayoutParams(24.dp, 24.dp).apply {
                 marginEnd = 14.dp
             })
-            val labels = LinearLayout(this).apply {
+            val labels = LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.VERTICAL
             }
-            labels.addView(TextView(this).apply {
+            labels.addView(TextView(this@MainActivity).apply {
                 text = title
                 textSize = 15f
                 setTypeface(null, android.graphics.Typeface.BOLD)
                 setTextColor(onSurface)
             })
-            labels.addView(TextView(this).apply {
+            labels.addView(TextView(this@MainActivity).apply {
                 text = description
                 textSize = 12f
                 setTextColor(onVariant)
                 setPadding(0, 4.dp, 0, 0)
             })
-            val toggle = androidx.appcompat.widget.SwitchCompat(this).apply {
+            val toggle = androidx.appcompat.widget.SwitchCompat(themedContext()).apply {
                 isChecked = checked
                 contentDescription = title
                 setOnCheckedChangeListener { _, value -> onChanged(value) }
@@ -6391,13 +7669,48 @@ class MainActivity : AppCompatActivity() {
             content.addView(row, LinearLayout.LayoutParams(-1, -2).apply {
                 bottomMargin = 8.dp
             })
+            return toggle
         }
+
+        fun show(onDismiss: () -> Unit) {
+            dialog.setContentView(screen)
+            dialog.setCancelable(true)
+            dialog.setCanceledOnTouchOutside(false)
+            dialog.setOnKeyListener { _, keyCode, event ->
+                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
+                    dialog.dismiss()
+                    true
+                } else false
+            }
+            dialog.setOnDismissListener { onDismiss() }
+            dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+            dialog.show()
+            dialog.window?.setLayout(-1, -1)
+        }
+    }
+
+    private fun showSettings() {
+        if (activeSettingsDialog?.isShowing == true) return
+        settingsDialogOpen = true
+        val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        val dialog = android.app.Dialog(themedContext())
+        activeSettingsDialog = dialog
+        val ui = SettingsPageUi(dialog, "Settings", "Browser preferences and protection")
+        fun addSection(title: String, subtitle: String) = ui.addSection(title, subtitle)
+        fun addRow(iconRes: Int, title: String, description: String, action: () -> Unit): TextView =
+            ui.addRow(iconRes, title, description, action)
+        fun addSwitchRow(
+            iconRes: Int,
+            title: String,
+            description: String,
+            checked: Boolean,
+            onChanged: (Boolean) -> Unit
+        ) = ui.addSwitchRow(iconRes, title, description, checked, onChanged)
 
         addSection("General & appearance", "Set how Zero Browser looks and searches.")
         fun searchEngineLabel(key: String?): String = when (key) {
             "google" -> "Google"
             "wikipedia" -> "Wikipedia"
-            "youtube" -> "YouTube"
             "bing" -> "Microsoft Bing"
             "duckduckgo" -> "DuckDuckGo"
             "yahoo" -> "Yahoo"
@@ -6424,177 +7737,47 @@ class MainActivity : AppCompatActivity() {
             val labels = arrayOf("System default", "Light", "Dark")
             val keys = arrayOf("system", "light", "dark")
             val selected = keys.indexOf(prefs.getString("theme_mode", "system")).coerceAtLeast(0)
-            android.app.AlertDialog.Builder(this)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                 .setTitle("Theme")
                 .setSingleChoiceItems(labels, selected) { choiceDialog, index ->
-                    prefs.edit().putString("theme_mode", keys[index]).apply()
+                    prefs.edit().putString("theme_mode", keys[index]).commit()
                     themeDesc.text = "Current: ${themeLabel(keys[index])}"
-                    val mode = when (keys[index]) {
-                        "light" -> AppCompatDelegate.MODE_NIGHT_NO
-                        "dark" -> AppCompatDelegate.MODE_NIGHT_YES
-                        else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-                    }
                     choiceDialog.dismiss()
-                    AppCompatDelegate.setDefaultNightMode(mode)
+                    applyThemeToLiveUi(keys[index])
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        lateinit var addressPosDesc: TextView
+        fun addressPosLabel(key: String?): String =
+            if (key == "top") "Top (Classic)" else "Bottom (Floating Safari · Experimental)"
+        addressPosDesc = addRow(
+            R.drawable.ic_settings_search,
+            "Address bar position",
+            "Current: ${addressPosLabel(prefs.getString("address_bar_position", "bottom"))}"
+        ) {
+            val labels = arrayOf("Bottom (Floating Safari · Experimental)", "Top (Classic)")
+            val keys = arrayOf("bottom", "top")
+            val selected = if (prefs.getString("address_bar_position", "bottom") == "top") 1 else 0
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                .setTitle("Address bar position")
+                .setSingleChoiceItems(labels, selected) { choiceDialog, index ->
+                    prefs.edit().putString("address_bar_position", keys[index]).apply()
+                    addressPosDesc.text = "Current: ${addressPosLabel(keys[index])}"
+                    choiceDialog.dismiss()
+                    applyAddressBarPosition(keys[index])
                 }
                 .setNegativeButton("Cancel", null)
                 .show()
         }
 
-        addSection("Privacy & security", "Protection controls, site access and privacy data.")
-        addSwitchRow(
-            R.drawable.ic_settings_https,
-            "HTTPS-first navigation",
-            "Try HTTPS first; ask before falling back to an unencrypted HTTP connection",
-            prefs.getBoolean("https_first_enabled", false)
-        ) { enabled ->
-            prefs.edit().putBoolean("https_first_enabled", enabled).apply()
-            Toast.makeText(
-                this,
-                if (enabled) "HTTPS-first navigation enabled" else "HTTPS-first navigation disabled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        addSwitchRow(
-            R.drawable.ic_settings_clear_data,
-            "Clear history on exit",
-            "Clear history, recently closed tabs and saved open tabs when you tap Exit browser",
-            prefs.getBoolean("clear_history_on_exit", false)
-        ) { enabled ->
-            prefs.edit().putBoolean("clear_history_on_exit", enabled).apply()
-        }
-        addSwitchRow(
-            R.drawable.ic_settings_keyboard,
-            "Block personalized keyboard learning",
-            "Prevent keyboard personalization in website fields; an already-focused field may need refocusing",
-            prefs.getBoolean("block_personalized_learning", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("block_personalized_learning", enabled).apply()
-            tabs.filter { it !in privateTabs }.forEach { tab ->
-                runCatching {
-                    tab.settings.setPersonalizedLearningEnabled(!enabled)
-                }
-            }
-            Toast.makeText(
-                this,
-                if (enabled) "Keyboard personalization blocked" else "Keyboard personalization allowed",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        addSwitchRow(
-            R.drawable.ic_settings_tracking,
-            "Remove tracking parameters",
-            "Strip common ad and analytics IDs from top-level website links",
-            prefs.getBoolean("tracking_parameter_cleanup_enabled", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("tracking_parameter_cleanup_enabled", enabled).apply()
-            Toast.makeText(
-                this,
-                if (enabled) "Tracking parameter cleanup enabled" else "Tracking parameter cleanup disabled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        addSection("Ad & tracker shield", "uBlock-compatible network, script, scriptlet, cosmetic and cookie blocking.")
-        addSwitchRow(
-            R.drawable.ic_settings_adblock,
-            "Ad & tracker blocking",
-            "Block ads, trackers, popups and unwanted third-party subresources",
-            prefs.getBoolean("adblock_enabled", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("adblock_enabled", enabled).apply()
-            applyAdblockPolicyToAllTabs()
-            Toast.makeText(
-                this,
-                if (enabled) "Ad & tracker shield enabled" else "Ad & tracker shield disabled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-        addSwitchRow(
-            R.drawable.ic_settings_javascript,
-            "Script & anti-adblock protection",
-            "Block ad/tracker scripts, apply \$redirect surrogates and run ##+js() scriptlets",
-            prefs.getBoolean("adblock_script_blocking_enabled", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("adblock_script_blocking_enabled", enabled).apply()
-            applyAdblockPolicyToAllTabs()
-        }
-        addSwitchRow(
+        addSection("Privacy & security", "Protection, ad & tracker shield, permissions and privacy signals.")
+        addRow(
             R.drawable.ic_settings_shield,
-            "Cosmetic & cookie-banner hiding",
-            "Hide ad slots, sponsored cards, procedural :has() elements and cookie consent overlays",
-            prefs.getBoolean("adblock_cosmetic_enabled", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("adblock_cosmetic_enabled", enabled).apply()
-            applyAdblockPolicyToAllTabs()
-        }
-        addSwitchRow(
-            R.drawable.ic_settings_cookies,
-            "Strip tracker cookies",
-            "Remove Cookie headers on matched ad/tracker requests alongside third-party cookie policy",
-            prefs.getBoolean("adblock_cookie_blocking_enabled", true)
-        ) { enabled ->
-            prefs.edit().putBoolean("adblock_cookie_blocking_enabled", enabled).apply()
-            applyAdblockPolicyToAllTabs()
-        }
-        val lastRules = prefs.getInt("adblock_last_rule_count", 0)
-        val lastSources = prefs.getInt("adblock_last_source_count", 0)
-        val filterStatus = if (lastRules > 0) {
-            "Active: $lastRules rules from $lastSources lists · Tap to update EasyList, EasyPrivacy & uBlock lists"
-        } else {
-            "Using bundled rules · Tap to download EasyList, EasyPrivacy, uBlock & cookie lists"
-        }
-        addRow(R.drawable.ic_download_retry, "Update adblock filter lists", filterStatus) {
-            Toast.makeText(this, "Updating uBlock & EasyList filters...", Toast.LENGTH_SHORT).show()
-            adblockExecutor.execute {
-                runCatching { FilterListUpdater.update(this) }
-                    .onSuccess { result ->
-                        adblockHandler.post {
-                            if (!isFinishing && !isDestroyed) {
-                                refreshAdblockRulesForOpenTabs()
-                                Toast.makeText(
-                                    this,
-                                    "Updated ${result.ruleCount} rules from ${result.sourceCount} lists",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-                    .onFailure {
-                        adblockHandler.post {
-                            if (!isFinishing && !isDestroyed) {
-                                Toast.makeText(
-                                    this,
-                                    "Filter list update failed; keeping active rules",
-                                    Toast.LENGTH_LONG
-                                ).show()
-                            }
-                        }
-                    }
-            }
-        }
-
-        addSwitchRow(
-            R.drawable.ic_settings_shield,
-            "Tracking Prevention",
-            "Reduce known tracking across websites",
-            prefs.getBoolean("tracking_prevention_enabled", true)
-        ) { enabled ->
-            (application as ZeroBrowserApplication).browserContext.setTrackingPreventionEnabled(enabled)
-            privateBrowserContext?.setTrackingPreventionEnabled(enabled)
-            prefs.edit().putBoolean("tracking_prevention_enabled", enabled).apply()
-            Toast.makeText(this, "Tracking Prevention ${if (enabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
-        }
-        addRow(R.drawable.ic_globe, "Third-party activity", "Review third-party domains WebKit observed in loaded pages") {
-            showTrackingPreventionSummary()
-        }
-        addRow(R.drawable.ic_settings_permissions, "Website permissions", "Manage location and notification permissions") {
-            showWebsitePermissionManager()
-        }
-        addRow(R.drawable.ic_settings_cookies, "Cookie controls", "Choose how websites can use cookies") {
-            showCookieControls()
-        }
-        addRow(R.drawable.ic_settings_clear_data, "Clear browsing data", "Clear history, cookies, cache and website data") {
-            showClearBrowsingDataDialog()
+            "Privacy & security",
+            "HTTPS-first, Safe Browsing, App Lock, Ad & tracker shield, and Privacy signals"
+        ) {
+            showPrivacyAndSecuritySettings()
         }
 
         addSection("Website controls", "Control scripts and how pages are displayed.")
@@ -6620,20 +7803,6 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("desktop_site", enabled).apply()
             tabs.forEach { tab -> applyDesktopSite(tab, enabled) }
             tabs.getOrNull(activeTabIndex)?.reload()
-        }
-        addRow(R.drawable.ic_settings_zoom, "Page zoom", "Adjust text and page scale") {
-            showPageZoom()
-        }
-
-        addSection("Tabs, history & downloads", "Manage saved pages, browsing history and files.")
-        addRow(R.drawable.ic_menu_bookmarks, "Bookmarks", "View and manage saved pages") {
-            showBookmarks()
-        }
-        addRow(R.drawable.ic_menu_history, "History", "Review and manage visited websites") {
-            showHistory()
-        }
-        addRow(R.drawable.ic_menu_downloads, "Downloads", "View progress and manage downloaded files") {
-            showDownloadManager()
         }
 
         addSection("Media", "Choose how websites play audio and video.")
@@ -6668,33 +7837,326 @@ class MainActivity : AppCompatActivity() {
         }
 
         addSection("Automatic cleanup", "Choose which browser data is removed when you tap Exit browser.")
-        addSwitchRow(
-            R.drawable.ic_settings_cookies,
-            "Clear cookies and site storage on exit",
-            "Remove cookies, local storage, IndexedDB and other website data",
-            prefs.getBoolean("clear_site_data_on_exit", false)
-        ) { enabled -> prefs.edit().putBoolean("clear_site_data_on_exit", enabled).apply() }
-        addSwitchRow(
+        val exitCleanupKeys = arrayOf(
+            "clear_history_on_exit",
+            "clear_site_data_on_exit",
+            "clear_cache_on_exit",
+            "clear_download_list_on_exit",
+            "clear_tracking_records_on_exit"
+        )
+        val exitCleanupShortLabels = arrayOf(
+            "History",
+            "Cookies & storage",
+            "Cache",
+            "Downloads list",
+            "Tracker records"
+        )
+        val exitCleanupDialogLabels = arrayOf(
+            "Browsing history & open tabs",
+            "Cookies & site storage",
+            "Cached files",
+            "Downloads list",
+            "Tracker records (ITP)"
+        )
+        fun exitCleanupSummary(): String {
+            val active = exitCleanupKeys.indices
+                .filter { prefs.getBoolean(exitCleanupKeys[it], false) }
+                .map { exitCleanupShortLabels[it] }
+            return if (active.isEmpty()) {
+                "Off · Tap to choose what to clear on exit"
+            } else {
+                "On: ${active.joinToString(", ")}"
+            }
+        }
+        lateinit var exitCleanupDesc: TextView
+        exitCleanupDesc = addRow(
             R.drawable.ic_settings_clear_data,
-            "Clear cache on exit",
-            "Remove cached images, scripts and other downloaded page resources",
-            prefs.getBoolean("clear_cache_on_exit", false)
-        ) { enabled -> prefs.edit().putBoolean("clear_cache_on_exit", enabled).apply() }
-        addSwitchRow(
-            R.drawable.ic_menu_downloads,
-            "Clear downloads list on exit",
-            "Remove browser download history; downloaded files are not deleted",
-            prefs.getBoolean("clear_download_list_on_exit", false)
-        ) { enabled -> prefs.edit().putBoolean("clear_download_list_on_exit", enabled).apply() }
-        addSwitchRow(
-            R.drawable.ic_settings_shield,
-            "Clear tracker records on exit",
-            "Remove WebKit Intelligent Tracking Prevention's saved site-relationship data",
-            prefs.getBoolean("clear_tracking_records_on_exit", false)
-        ) { enabled -> prefs.edit().putBoolean("clear_tracking_records_on_exit", enabled).apply() }
+            "Clear data on exit",
+            exitCleanupSummary()
+        ) {
+            val checked = BooleanArray(exitCleanupKeys.size) { idx ->
+                prefs.getBoolean(exitCleanupKeys[idx], false)
+            }
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                .setTitle("Clear data on exit")
+                .setMultiChoiceItems(exitCleanupDialogLabels, checked) { _, which, isChecked ->
+                    checked[which] = isChecked
+                }
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Save") { _, _ ->
+                    val editor = prefs.edit()
+                    exitCleanupKeys.forEachIndexed { idx, key ->
+                        editor.putBoolean(key, checked[idx])
+                    }
+                    editor.apply()
+                    exitCleanupDesc.text = exitCleanupSummary()
+                }
+                .show()
+        }
 
-        addSection("Advanced privacy signals", "Enforced natively on HTTP requests, settings, and document start.")
-        addSwitchRow(
+        addSection("About", "App information, developer and open-source licenses.")
+        addRow(
+            R.drawable.ic_settings_about,
+            "About Zero Browser",
+            "Version ${BuildConfig.VERSION_NAME} · Developed by Deepak"
+        ) {
+            showAboutPage()
+        }
+
+        ui.show {
+            if (activeSettingsDialog === dialog) {
+                activeSettingsDialog = null
+                settingsDialogOpen = false
+            }
+        }
+    }
+
+    private fun showPrivacyAndSecuritySettings() {
+        if (activePrivacySettingsDialog?.isShowing == true) return
+        val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        val dialog = android.app.Dialog(themedContext())
+        activePrivacySettingsDialog = dialog
+        val ui = SettingsPageUi(
+            dialog,
+            "Privacy & security",
+            "Protection controls, ad & tracker shield, and privacy signals"
+        )
+
+        ui.addSection("Privacy & security", "Protection controls, site access and privacy data.")
+        ui.addSwitchRow(
+            R.drawable.ic_settings_https,
+            "HTTPS-first navigation",
+            "Try HTTPS first; ask before falling back to an unencrypted HTTP connection",
+            prefs.getBoolean("https_first_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("https_first_enabled", enabled).apply()
+            Toast.makeText(
+                this,
+                if (enabled) "HTTPS-first navigation enabled" else "HTTPS-first navigation disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_shield,
+            "Safe browsing protection",
+            "Warn locally before opening known phishing or lookalike credential-harvesting domains",
+            prefs.getBoolean("safe_browsing_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("safe_browsing_enabled", enabled).apply()
+        }
+        lateinit var appLockSwitch: androidx.appcompat.widget.SwitchCompat
+        appLockSwitch = ui.addSwitchRow(
+            R.drawable.ic_settings_shield,
+            "Lock browser with Biometric / PIN",
+            "Require device biometric or screen-lock PIN when opening or returning to Zero Browser",
+            prefs.getBoolean("app_lock_enabled", false)
+        ) { enabled ->
+            if (enabled) {
+                val bm = getSystemService(android.hardware.biometrics.BiometricManager::class.java)
+                val authenticators = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                val canAuth = bm?.canAuthenticate(authenticators) ==
+                    android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS
+                if (!canAuth) {
+                    Toast.makeText(
+                        this,
+                        "Set up a device PIN, pattern, or biometric first in Android Settings",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    prefs.edit().putBoolean("app_lock_enabled", false).apply()
+                    appLockSwitch.isChecked = false
+                    return@addSwitchRow
+                }
+            }
+            prefs.edit().putBoolean("app_lock_enabled", enabled).apply()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_clear_data,
+            "Auto-close private tabs after 5 min",
+            "Close all private tabs and clear private session data after 5 minutes in the background",
+            prefs.getBoolean("private_tabs_auto_wipe", false)
+        ) { enabled ->
+            prefs.edit().putBoolean("private_tabs_auto_wipe", enabled).apply()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_keyboard,
+            "Block personalized keyboard learning",
+            "Prevent keyboard personalization in website fields; an already-focused field may need refocusing",
+            prefs.getBoolean("block_personalized_learning", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("block_personalized_learning", enabled).apply()
+            tabs.filter { it !in privateTabs }.forEach { tab ->
+                runCatching {
+                    tab.settings.setPersonalizedLearningEnabled(!enabled)
+                }
+            }
+            Toast.makeText(
+                this,
+                if (enabled) "Keyboard personalization blocked" else "Keyboard personalization allowed",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_tracking,
+            "Remove tracking parameters",
+            "Strip common ad and analytics IDs from top-level website links",
+            prefs.getBoolean("tracking_parameter_cleanup_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("tracking_parameter_cleanup_enabled", enabled).apply()
+            Toast.makeText(
+                this,
+                if (enabled) "Tracking parameter cleanup enabled" else "Tracking parameter cleanup disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        ui.addSection("Ad & tracker shield", "uBlock-compatible network, script, scriptlet, cosmetic and cookie blocking.")
+        ui.addSwitchRow(
+            R.drawable.ic_settings_adblock,
+            "Ad & tracker blocking",
+            "Block ads, trackers, popups and unwanted third-party subresources",
+            prefs.getBoolean("adblock_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("adblock_enabled", enabled).apply()
+            applyAdblockPolicyToAllTabs()
+            Toast.makeText(
+                this,
+                if (enabled) "Ad & tracker shield enabled" else "Ad & tracker shield disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_javascript,
+            "Script & anti-adblock protection",
+            "Block ad/tracker scripts, apply \$redirect surrogates and run ##+js() scriptlets",
+            prefs.getBoolean("adblock_script_blocking_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("adblock_script_blocking_enabled", enabled).apply()
+            applyAdblockPolicyToAllTabs()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_shield,
+            "Cosmetic & cookie-banner hiding",
+            "Hide ad slots, sponsored cards, procedural :has() elements and cookie consent overlays",
+            prefs.getBoolean("adblock_cosmetic_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("adblock_cosmetic_enabled", enabled).apply()
+            applyAdblockPolicyToAllTabs()
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_cookies,
+            "Strip tracker cookies",
+            "Remove Cookie headers on matched ad/tracker requests alongside third-party cookie policy",
+            prefs.getBoolean("adblock_cookie_blocking_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("adblock_cookie_blocking_enabled", enabled).apply()
+            applyAdblockPolicyToAllTabs()
+        }
+        fun adblockModeSummary(mode: String?): String = if (mode == "aggressive") {
+            "Aggressive — Block first-party and third-party ads, scripts & trackers"
+        } else {
+            "Standard — Block third-party ads & trackers (Recommended)"
+        }
+        lateinit var adblockModeDesc: TextView
+        adblockModeDesc = ui.addRow(
+            R.drawable.ic_settings_adblock,
+            "Adblock protection mode",
+            adblockModeSummary(prefs.getString("adblock_mode", "standard"))
+        ) {
+            val labels = arrayOf(
+                "Standard — Block third-party ads & trackers (Recommended)",
+                "Aggressive — Also block first-party ads, scripts & trackers"
+            )
+            val values = arrayOf("standard", "aggressive")
+            val checked = values.indexOf(prefs.getString("adblock_mode", "standard")).coerceAtLeast(0)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                .setTitle("Adblock protection mode")
+                .setSingleChoiceItems(labels, checked) { picker, which ->
+                    val chosen = values[which]
+                    prefs.edit().putString("adblock_mode", chosen).apply()
+                    adblockModeDesc.text = adblockModeSummary(chosen)
+                    applyAdblockPolicyToAllTabs()
+                    picker.dismiss()
+                }
+                .setNegativeButton("Cancel", null)
+                .show()
+        }
+        val regionalPair = FilterListUpdater.regionalSourceForLocale()
+        val regionalSubtitle = if (regionalPair != null) {
+            "Auto-include ${regionalPair.first} filter list for ${java.util.Locale.getDefault().displayLanguage}"
+        } else {
+            "Auto-include regional filter list when available for your device language"
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_globe,
+            "Regional language filters",
+            regionalSubtitle,
+            prefs.getBoolean("adblock_regional_enabled", true)
+        ) { enabled ->
+            prefs.edit().putBoolean("adblock_regional_enabled", enabled).apply()
+        }
+        val lastRules = prefs.getInt("adblock_last_rule_count", 0)
+        val lastSources = prefs.getInt("adblock_last_source_count", 0)
+        val filterStatus = if (lastRules > 0) {
+            "Active: $lastRules rules from $lastSources lists · Tap to update EasyList, EasyPrivacy & uBlock lists"
+        } else {
+            "Using bundled rules · Tap to download EasyList, EasyPrivacy, uBlock & cookie lists"
+        }
+        ui.addRow(R.drawable.ic_download_retry, "Update adblock filter lists", filterStatus) {
+            Toast.makeText(this, "Updating uBlock & EasyList filters...", Toast.LENGTH_SHORT).show()
+            adblockExecutor.execute {
+                runCatching { FilterListUpdater.update(this) }
+                    .onSuccess { result ->
+                        adblockHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                refreshAdblockRulesForOpenTabs()
+                                Toast.makeText(
+                                    this,
+                                    "Updated ${result.ruleCount} rules from ${result.sourceCount} lists",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                    .onFailure {
+                        adblockHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                Toast.makeText(
+                                    this,
+                                    "Filter list update failed; keeping active rules",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+            }
+        }
+        ui.addSwitchRow(
+            R.drawable.ic_settings_shield,
+            "Tracking Prevention",
+            "Reduce known tracking across websites",
+            prefs.getBoolean("tracking_prevention_enabled", true)
+        ) { enabled ->
+            (application as ZeroBrowserApplication).browserContext.setTrackingPreventionEnabled(enabled)
+            privateBrowserContext?.setTrackingPreventionEnabled(enabled)
+            prefs.edit().putBoolean("tracking_prevention_enabled", enabled).apply()
+            Toast.makeText(this, "Tracking Prevention ${if (enabled) "enabled" else "disabled"}", Toast.LENGTH_SHORT).show()
+        }
+        ui.addRow(R.drawable.ic_globe, "Third-party activity", "Review third-party domains WebKit observed in loaded pages") {
+            showTrackingPreventionSummary()
+        }
+        ui.addRow(R.drawable.ic_settings_permissions, "Website permissions", "Manage location and notification permissions") {
+            showWebsitePermissionManager()
+        }
+        ui.addRow(R.drawable.ic_settings_cookies, "Cookie controls", "Choose how websites can use cookies") {
+            showCookieControls()
+        }
+        ui.addRow(R.drawable.ic_settings_clear_data, "Clear browsing data", "Clear history, cookies, cache and website data") {
+            showClearBrowsingDataDialog()
+        }
+
+        ui.addSection("Advanced privacy signals", "Enforced natively on HTTP requests, settings, and document start.")
+        ui.addSwitchRow(
             R.drawable.ic_settings_shield,
             "Global Privacy Control",
             "Send HTTP Sec-GPC: 1 header and expose navigator.globalPrivacyControl=true",
@@ -6703,7 +8165,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("gpc_signal_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_settings_shield,
             "Do Not Track",
             "Send HTTP DNT: 1 header and expose navigator.doNotTrack='1'",
@@ -6712,7 +8174,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("dnt_signal_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_settings_shield,
             "Referrer protection",
             "Strip Referer headers across cross-origin/redirect requests and set no-referrer policy",
@@ -6721,7 +8183,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("referrer_protection_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_settings_webrtc,
             "Disable DNS prefetching",
             "Prevent speculative WebKit and link[rel=dns-prefetch] hostname lookups",
@@ -6729,6 +8191,19 @@ class MainActivity : AppCompatActivity() {
         ) { enabled ->
             prefs.edit().putBoolean("dns_prefetch_protection_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
+        }
+        ui.addRow(
+            R.drawable.ic_settings_shield,
+            "Private DNS (Encrypted DNS)",
+            getPrivateDnsStatusSummary()
+        ) {
+            runCatching {
+                startActivity(android.content.Intent(android.provider.Settings.ACTION_WIRELESS_SETTINGS))
+            }.onFailure {
+                runCatching {
+                    startActivity(android.content.Intent(android.provider.Settings.ACTION_SETTINGS))
+                }
+            }
         }
         val currentWebRtcMode = WebRtcPrivacyPolicy.normalizeMode(
             prefs.getString("webrtc_policy", null),
@@ -6750,13 +8225,13 @@ class MainActivity : AppCompatActivity() {
             else -> "WebRTC PeerConnection & MediaStream APIs disabled"
         }
         lateinit var webRtcDesc: TextView
-        webRtcDesc = addRow(R.drawable.ic_settings_webrtc, "WebRTC IP leak protection", webRtcSummaryFor(currentWebRtcMode)) {
+        webRtcDesc = ui.addRow(R.drawable.ic_settings_webrtc, "WebRTC IP leak protection", webRtcSummaryFor(currentWebRtcMode)) {
             val latestMode = WebRtcPrivacyPolicy.normalizeMode(
                 prefs.getString("webrtc_policy", null),
                 prefs.getBoolean("block_webrtc_enabled", true)
             )
             val checked = webRtcValues.indexOf(latestMode).coerceAtLeast(0)
-            android.app.AlertDialog.Builder(this)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                 .setTitle("WebRTC IP leak protection")
                 .setSingleChoiceItems(webRtcLabels, checked) { picker, which ->
                     val chosen = webRtcValues[which]
@@ -6771,7 +8246,7 @@ class MainActivity : AppCompatActivity() {
                 .setNegativeButton("Cancel", null)
                 .show()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_settings_shield,
             "Reduce fingerprinting surface",
             "Protect Canvas, OffscreenCanvas + Workers, WebGL readPixels, AudioAnalyser, Fonts, and Screen",
@@ -6780,7 +8255,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("fingerprinting_reduction_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_menu_history,
             "Mask timezone as UTC",
             "Report UTC in Date and Intl.DateTimeFormat to reduce timezone fingerprinting",
@@ -6789,7 +8264,7 @@ class MainActivity : AppCompatActivity() {
             prefs.edit().putBoolean("mask_timezone_enabled", enabled).apply()
             applyPrivacyScriptToTabs()
         }
-        addSwitchRow(
+        ui.addSwitchRow(
             R.drawable.ic_globe,
             "Standardize browser language",
             "Align Accept-Language header and navigator.languages to en-US consistently",
@@ -6799,30 +8274,160 @@ class MainActivity : AppCompatActivity() {
             applyPrivacyScriptToTabs()
         }
 
-        addSection("Privacy dashboard", "Verified browser-side actions and WebKit-observed third-party activity.")
-        addRow(R.drawable.ic_menu_shield, "Protection activity", "View available counters and telemetry limitations") {
-            showPrivacyDashboard()
-        }
-
-        dialog.setContentView(screen)
-        dialog.setCancelable(true)
-        dialog.setCanceledOnTouchOutside(false)
-        dialog.setOnKeyListener { _, keyCode, event ->
-            if (keyCode == android.view.KeyEvent.KEYCODE_BACK && event.action == android.view.KeyEvent.ACTION_UP) {
-                dialog.dismiss()
-                true
-            } else false
-        }
-        dialog.setCanceledOnTouchOutside(false)
-        dialog.setOnDismissListener {
-            if (activeSettingsDialog === dialog) {
-                activeSettingsDialog = null
-                settingsDialogOpen = false
+        ui.show {
+            if (activePrivacySettingsDialog === dialog) {
+                activePrivacySettingsDialog = null
             }
         }
-        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
-        dialog.show()
-        dialog.window?.setLayout(-1, -1)
+    }
+
+    private fun showAboutPage() {
+        if (activeAboutDialog?.isShowing == true) return
+        val ctx = themedContext()
+        val dialog = android.app.Dialog(ctx)
+        activeAboutDialog = dialog
+        val ui = SettingsPageUi(
+            dialog,
+            "About Zero Browser",
+            "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+        )
+
+        val surface = themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface)
+        val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
+        val onVariant = themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint)
+        val primary = themedColor(com.google.android.material.R.attr.colorPrimary, R.color.zero_accent)
+
+        val heroCard = LinearLayout(ctx).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(20.dp, 24.dp, 20.dp, 22.dp)
+            background = android.graphics.drawable.GradientDrawable().apply {
+                cornerRadius = 22.dp.toFloat()
+                setColor(surface)
+            }
+        }
+        heroCard.addView(ImageView(ctx).apply {
+            setImageResource(R.mipmap.ic_launcher)
+            contentDescription = "Zero Browser logo"
+        }, LinearLayout.LayoutParams(68.dp, 68.dp))
+        heroCard.addView(TextView(ctx).apply {
+            text = "Zero Browser"
+            textSize = 22f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(onSurface)
+            setPadding(0, 14.dp, 0, 2.dp)
+        })
+        heroCard.addView(TextView(ctx).apply {
+            text = "Version ${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE}) · Developed by Deepak"
+            textSize = 13f
+            setTypeface(null, android.graphics.Typeface.BOLD)
+            setTextColor(primary)
+            gravity = Gravity.CENTER
+        })
+        heroCard.addView(TextView(ctx).apply {
+            text = "A fast, privacy-first Android browser powered by WPE WebKit and Rust adblocking — " +
+                "engineered for zero tracking, strong security defaults, and distraction-free browsing."
+            textSize = 13f
+            setTextColor(onVariant)
+            gravity = Gravity.CENTER
+            setLineSpacing(0f, 1.25f)
+            setPadding(0, 12.dp, 0, 0)
+        })
+        ui.content.addView(heroCard, LinearLayout.LayoutParams(-1, -2).apply {
+            topMargin = 8.dp
+            bottomMargin = 8.dp
+        })
+
+        ui.addSection("Credits", "Project authorship and core architecture.")
+        ui.addRow(
+            R.drawable.ic_settings_about,
+            "Developer",
+            "Deepak"
+        ) {
+            Toast.makeText(this, "Zero Browser · Built by Deepak", Toast.LENGTH_SHORT).show()
+        }
+        ui.addRow(
+            R.drawable.ic_settings_shield,
+            "Browser & Shield Engine",
+            "WPE WebKit 2.55 + Brave adblock-rust (v0.13.6)"
+        ) { }
+
+        ui.addSection("Open-source licenses", "Third-party software and filter lists used in Zero Browser.")
+        fun showLicenseDialog(title: String, body: String) {
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
+                .setTitle(title)
+                .setMessage(body)
+                .setPositiveButton("Close", null)
+                .show()
+        }
+        ui.addRow(
+            R.drawable.ic_globe,
+            "WPE WebKit & WPE Android",
+            "LGPL-2.1 · Igalia S.L. & WebKit Contributors"
+        ) {
+            showLicenseDialog(
+                "WPE WebKit & WPE Android",
+                "Licensed under the GNU Lesser General Public License v2.1 (LGPL-2.1) and WebKit BSD/LGPL components.\n\n" +
+                    "Provides the core web rendering engine, networking, media playback, and Android wpeview wrapper."
+            )
+        }
+        ui.addRow(
+            R.drawable.ic_settings_adblock,
+            "Brave adblock-rust",
+            "MPL-2.0 · Brave Software (v0.13.6)"
+        ) {
+            showLicenseDialog(
+                "Brave adblock-rust",
+                "Licensed under the Mozilla Public License 2.0 (MPL-2.0).\n\n" +
+                    "Powers Zero Browser's Rust network, scriptlet, `\$redirect` surrogate, and cosmetic filtering engine, " +
+                    "along with serde, serde_json, base64, psl, idna, regex, and aho-corasick (MIT / Apache-2.0 / Unicode-3.0)."
+            )
+        }
+        ui.addRow(
+            R.drawable.ic_settings_theme,
+            "AndroidX, Material 3 & Kotlin",
+            "Apache-2.0 · JetBrains & Google"
+        ) {
+            showLicenseDialog(
+                "AndroidX, Material 3 & Kotlin",
+                "Licensed under the Apache License 2.0:\n\n" +
+                    "• Kotlin Standard Library\n" +
+                    "• AndroidX AppCompat, Core KTX, WorkManager\n" +
+                    "• Material Components for Android (Material 3)\n" +
+                    "• Khronos OpenXR Loader"
+            )
+        }
+        ui.addRow(
+            R.drawable.ic_settings_tracking,
+            "Filter Lists & Threat Feeds",
+            "EasyList, EasyPrivacy, uAssets, Peter Lowe (GPLv3 / CC-BY-SA)"
+        ) {
+            showLicenseDialog(
+                "Filter Lists & Threat Feeds",
+                "• EasyList & EasyPrivacy (GPLv3 / CC-BY-SA 3.0)\n" +
+                    "• uBlock Origin uAssets: filters, privacy, quick-fixes, annoyances-cookies, unbreak, badware (GPLv3)\n" +
+                    "• Peter Lowe's Ad and Tracking Server List\n" +
+                    "• Regional EasyList / Adblock Plus filter lists"
+            )
+        }
+        ui.addRow(
+            R.drawable.ic_settings_media,
+            "Bundled Native Libraries",
+            "GStreamer, FFmpeg, OpenSSL, Cairo, HarfBuzz, ICU, SQLite"
+        ) {
+            showLicenseDialog(
+                "Bundled Native Libraries",
+                "• Networking & TLS: OpenSSL (Apache-2.0), libcurl (MIT/curl), nghttp2 (MIT), libsoup-3.0 (LGPL-2.0+), GLib/GIO (LGPL-2.1+), libpsl (MIT)\n" +
+                    "• Media & Codecs: GStreamer (LGPL-2.1+), FFmpeg (LGPL-2.1+), OpenH264 & dav1d (BSD-2-Clause), Opus/Vorbis/Ogg/FLAC/WebP/libjpeg-turbo/libpng\n" +
+                    "• Graphics & Text: Cairo (LGPL-2.1/MPL-1.1), Pango (LGPL-2.0+), HarfBuzz (MIT), FreeType (FTL/GPLv2), ICU (Unicode-3.0), SQLite (Public Domain), zlib (Zlib)"
+            )
+        }
+
+        ui.show {
+            if (activeAboutDialog === dialog) {
+                activeAboutDialog = null
+            }
+        }
     }
 
     private fun applyNativePrivacyRequestPolicy(view: WebView) {
@@ -6852,21 +8457,34 @@ class MainActivity : AppCompatActivity() {
         ).show()
     }
 
-    private fun applyPrivacyScript(view: WebView) {
+    private fun applyPrivacyScript(view: WebView, overrideUrl: String? = null) {
         val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        val shieldOverride = SiteShieldPolicy.loadOverride(
+            getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE),
+            overrideUrl ?: view.url
+        )
+        val globalWebRtc = WebRtcPrivacyPolicy.normalizeMode(
+            prefs.getString("webrtc_policy", null),
+            prefs.getBoolean("block_webrtc_enabled", true)
+        )
         val policy = PrivacyProtectionPolicy(
             gpcEnabled = prefs.getBoolean("gpc_signal_enabled", true),
             dntEnabled = prefs.getBoolean("dnt_signal_enabled", true),
             referrerProtectionEnabled = prefs.getBoolean("referrer_protection_enabled", true),
-            fingerprintingReductionEnabled = prefs.getBoolean("fingerprinting_reduction_enabled", true),
+            fingerprintingReductionEnabled = SiteShieldPolicy.effectiveFingerprinting(
+                prefs.getBoolean("fingerprinting_reduction_enabled", true),
+                shieldOverride
+            ),
             maskTimezoneEnabled = prefs.getBoolean("mask_timezone_enabled", true),
             standardizeLanguageEnabled = prefs.getBoolean("standardize_language_enabled", true),
-            webRtcMode = WebRtcPrivacyPolicy.normalizeMode(
-                prefs.getString("webrtc_policy", null),
-                prefs.getBoolean("block_webrtc_enabled", true)
-            ),
+            webRtcMode = SiteShieldPolicy.effectiveWebRtcMode(globalWebRtc, shieldOverride),
             blockDnsPrefetchInDom = prefs.getBoolean("dns_prefetch_protection_enabled", true),
-            allowBackgroundAudio = prefs.getBoolean("background_audio_allowed", true)
+            allowBackgroundAudio = prefs.getBoolean("background_audio_allowed", true),
+            blockClickHijackOverlays = SiteShieldPolicy.effectiveAdblock(
+                prefs.getBoolean("adblock_enabled", true),
+                shieldOverride
+            ),
+            sessionSeed = privacySessionSeed
         )
         view.setDocumentStartScript(PrivacyScriptBuilder.build(policy))
     }
@@ -6916,9 +8534,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadUrlWithHttpsFirst(view: WebView, rawUrl: String) {
         val cleanedUrl = cleanTrackingParameters(rawUrl)
-        val httpsFirst = getSharedPreferences(
-            "zero_browser_settings", MODE_PRIVATE
-        ).getBoolean("https_first_enabled", false)
+        val httpsFirst = SiteShieldPolicy.effectiveHttpsFirst(
+            getSharedPreferences(
+                "zero_browser_settings", MODE_PRIVATE
+            ).getBoolean("https_first_enabled", true),
+            SiteShieldPolicy.loadOverride(
+                getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE),
+                cleanedUrl
+            )
+        )
         val targetUrl = if (httpsFirst) {
             runCatching {
                 val uri = android.net.Uri.parse(cleanedUrl)
@@ -6958,7 +8582,7 @@ class MainActivity : AppCompatActivity() {
         val httpUrl = failedUri.buildUpon().scheme("http").build().toString()
 
         if (view !in tabs || isFinishing || isDestroyed) return
-        android.app.AlertDialog.Builder(this)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Secure connection unavailable")
             .setMessage(
                 "This site could not be reached over HTTPS. Continuing over HTTP is unencrypted " +
@@ -7018,16 +8642,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun createRoundedPillDrawable(
         fillColor: Int,
-        strokeColor: Int,
+        @Suppress("UNUSED_PARAMETER") strokeColor: Int,
         radiusDp: Float,
-        strokeWidthDp: Int = 1
+        @Suppress("UNUSED_PARAMETER") strokeWidthDp: Int = 0
     ): android.graphics.drawable.GradientDrawable = android.graphics.drawable.GradientDrawable().apply {
         shape = android.graphics.drawable.GradientDrawable.RECTANGLE
         cornerRadius = radiusDp * resources.displayMetrics.density
         setColor(fillColor)
-        if (strokeWidthDp > 0) {
-            setStroke(strokeWidthDp.dp, strokeColor)
-        }
     }
 
     private fun applyRoundedRipple(view: View, rippleColorBase: Int) {
@@ -7059,8 +8680,9 @@ class MainActivity : AppCompatActivity() {
         val cardFill = androidx.core.graphics.ColorUtils.setAlphaComponent(surfaceVariant, 150)
         val accentFill = androidx.core.graphics.ColorUtils.setAlphaComponent(primaryColor, 26)
 
-        // Quick Search Pill (real input on homepage; submits and animates top address bar in)
-        val searchPill = LinearLayout(this).apply {
+        if (!isBottomAddressBar()) {
+            // Quick Search Pill (real input on homepage in Top toolbar mode)
+            val searchPill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(18.dp, 0, 14.dp, 0)
@@ -7133,6 +8755,13 @@ class MainActivity : AppCompatActivity() {
             }
         }
         homeSearchInput = pillInput
+        attachDoubleTapDismiss(pillInput, isActive = { pillInput.hasFocus() }) {
+            hideKeyboardForView(pillInput)
+            pillInput.clearFocus()
+            if (::rootContainer.isInitialized) {
+                rootContainer.requestFocus()
+            }
+        }
         searchPill.setOnClickListener {
             pillInput.requestFocus()
             pillInput.post {
@@ -7144,12 +8773,15 @@ class MainActivity : AppCompatActivity() {
             pillInput,
             LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
         )
-        shortcutsContainer.addView(
-            searchPill,
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 48.dp).apply {
-                bottomMargin = 14.dp
-            }
-        )
+            shortcutsContainer.addView(
+                searchPill,
+                LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 48.dp).apply {
+                    bottomMargin = 14.dp
+                }
+            )
+        } else {
+            homeSearchInput = null
+        }
 
         if (isPrivateHome) {
             val privateBadge = TextView(this).apply {
@@ -7379,10 +9011,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun loadHistory(): MutableList<BrowserHistoryEntry> = synchronized(historyLock) {
         val array = runCatching {
-            org.json.JSONArray(
-                getSharedPreferences("zero_browser_history", MODE_PRIVATE)
-                    .getString("items", "[]")
-            )
+            val raw = getSharedPreferences("zero_browser_history", MODE_PRIVATE)
+                .getString("items", "[]")
+            org.json.JSONArray(SecureStorage.decrypt(raw) ?: "[]")
         }.getOrNull() ?: return mutableListOf()
 
         val result = mutableListOf<BrowserHistoryEntry>()
@@ -7430,7 +9061,7 @@ class MainActivity : AppCompatActivity() {
             )
         }
         getSharedPreferences("zero_browser_history", MODE_PRIVATE)
-            .edit().putString("items", array.toString()).apply()
+            .edit().putString("items", SecureStorage.encrypt(array.toString())).apply()
     }
 
     private fun loadBookmarks(): MutableList<BrowserBookmark> {
@@ -7498,28 +9129,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(16.dp, 12.dp, 16.dp, 12.dp)
             setBackgroundColor(surfaceContainer)
         }
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            cornerRadius = 24.dp
-            setPadding(0, 0, 0, 0)
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                themedColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.zero_surface)
-            )
-            contentDescription = "Back"
-            setOnClickListener { dialog.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back"
+        ) { dialog.dismiss() }
         header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
         val labels = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -7570,7 +9184,6 @@ class MainActivity : AppCompatActivity() {
                     background = android.graphics.drawable.GradientDrawable().apply {
                         cornerRadius = 16.dp.toFloat()
                         setColor(surfaceContainer)
-                        setStroke(1.dp, themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_hint))
                     }
                     setOnClickListener {
                         dialog.dismiss()
@@ -7634,7 +9247,7 @@ class MainActivity : AppCompatActivity() {
             setSingleLine(true)
             setSelection(text.length)
         }
-        android.app.AlertDialog.Builder(this)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Add bookmark")
             .setView(titleInput)
             .setPositiveButton("Save") { _, _ ->
@@ -7663,7 +9276,7 @@ class MainActivity : AppCompatActivity() {
             },
             onLongPress = { index ->
                 val item = entries.getOrNull(index) ?: return@showManagerList
-                android.app.AlertDialog.Builder(this)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                     .setTitle("Remove bookmark?")
                     .setMessage(item.title)
                     .setNegativeButton("Cancel", null)
@@ -7687,7 +9300,6 @@ class MainActivity : AppCompatActivity() {
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = 18.dp.toFloat()
                 setColor(themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface))
-                setStroke(1.dp, themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_hint))
             }
         }
         val popup = PopupWindow(menu, 240.dp, -2, true).apply {
@@ -7808,7 +9420,7 @@ class MainActivity : AppCompatActivity() {
             container.addView(cb)
         }
 
-        android.app.AlertDialog.Builder(this)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Clear browsing data")
             .setView(container)
             .setPositiveButton("Clear data") { _, _ ->
@@ -7875,28 +9487,11 @@ class MainActivity : AppCompatActivity() {
             setPadding(16.dp, 12.dp, 16.dp, 12.dp)
             setBackgroundColor(surfaceContainer)
         }
-        val back = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_arrow_back)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 24.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            setPadding(0, 0, 0, 0)
-            cornerRadius = 24.dp
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                themedColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.zero_surface)
-            )
-            contentDescription = "Back"
-            setOnClickListener { dialog.dismiss() }
-        }
+        val back = createTransparentIconButton(
+            iconRes = R.drawable.ic_arrow_back,
+            tint = onSurface,
+            contentDescriptionText = "Back"
+        ) { dialog.dismiss() }
         header.addView(back, LinearLayout.LayoutParams(48.dp, 48.dp))
 
         header.addView(TextView(this).apply {
@@ -7907,31 +9502,14 @@ class MainActivity : AppCompatActivity() {
             setPadding(14.dp, 0, 0, 0)
         }, LinearLayout.LayoutParams(0, -2, 1f))
 
-        val clearHistoryBtn = com.google.android.material.button.MaterialButton(
-            this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle
-        ).apply {
-            text = ""
-            setIconResource(R.drawable.ic_delete)
-            iconTint = android.content.res.ColorStateList.valueOf(onSurface)
-            iconSize = 22.dp
-            minWidth = 48.dp
-            minimumWidth = 48.dp
-            minHeight = 48.dp
-            minimumHeight = 48.dp
-            insetTop = 0
-            insetBottom = 0
-            setPadding(0, 0, 0, 0)
-            cornerRadius = 24.dp
-            strokeColor = android.content.res.ColorStateList.valueOf(android.graphics.Color.TRANSPARENT)
-            backgroundTintList = android.content.res.ColorStateList.valueOf(
-                themedColor(com.google.android.material.R.attr.colorSurfaceContainerHigh, R.color.zero_surface)
-            )
-            contentDescription = "Clear browsing history"
-            setOnClickListener {
-                showClearHistoryOptionsDialog {
-                    dialog.dismiss()
-                    showHistory()
-                }
+        val clearHistoryBtn = createTransparentIconButton(
+            iconRes = R.drawable.ic_delete,
+            tint = onSurface,
+            contentDescriptionText = "Clear browsing history"
+        ) {
+            showClearHistoryOptionsDialog {
+                dialog.dismiss()
+                showHistory()
             }
         }
         header.addView(clearHistoryBtn, LinearLayout.LayoutParams(48.dp, 48.dp))
@@ -7945,7 +9523,6 @@ class MainActivity : AppCompatActivity() {
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = 22.dp.toFloat()
                 setColor(surfaceContainer)
-                setStroke(1.dp, outline)
             }
         }
         val searchIcon = ImageView(this).apply {
@@ -8074,7 +9651,6 @@ class MainActivity : AppCompatActivity() {
                     background = android.graphics.drawable.GradientDrawable().apply {
                         cornerRadius = 16.dp.toFloat()
                         setColor(surfaceContainer)
-                        setStroke(1.dp, outline)
                     }
                     setOnClickListener {
                         dialog.dismiss()
@@ -8224,7 +9800,7 @@ class MainActivity : AppCompatActivity() {
         val keys = arrayOf("no_third_party", "always", "never")
         val labels = arrayOf("Block third-party cookies", "Allow all cookies", "Block all cookies")
         val selected = keys.indexOf(prefs.getString("cookie_policy", "no_third_party")).coerceAtLeast(0)
-        android.app.AlertDialog.Builder(this)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Cookie controls")
             .setSingleChoiceItems(labels, selected) { dialog, index ->
                 prefs.edit().putString("cookie_policy", keys[index]).apply()
@@ -8240,6 +9816,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPrivacyDashboard() {
         val prefs = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+        PrivacyDashboardStats.flushPending(prefs)
         val context = (application as ZeroBrowserApplication).browserContext
         val fetchThirdPartySummary: ((String) -> Unit) -> Unit = { callback ->
             if (!context.isTrackingPreventionEnabled()) {
@@ -8257,7 +9834,7 @@ class MainActivity : AppCompatActivity() {
         fetchThirdPartySummary { thirdPartySummary ->
             if (!isFinishing && !isDestroyed) {
                 PrivacyDashboardDialog.show(
-                    context = this,
+                    context = themedContext(),
                     prefs = prefs,
                     thirdPartySummaryText = thirdPartySummary,
                     onShieldToggled = { enabled ->
@@ -8274,7 +9851,7 @@ class MainActivity : AppCompatActivity() {
     private fun showTrackingPreventionSummary() {
         val context = (application as ZeroBrowserApplication).browserContext
         if (!context.isTrackingPreventionEnabled()) {
-            android.app.AlertDialog.Builder(this)
+            com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                 .setTitle("Tracker summary")
                 .setMessage("Tracking Prevention is turned off. Turn it on to let WebKit record third-party domains it encounters.")
                 .setPositiveButton("OK", null)
@@ -8294,7 +9871,7 @@ class MainActivity : AppCompatActivity() {
                                     tracker.getFirstParties().joinToString(", ") { it.getDomain() }
                             }
                     }
-                    android.app.AlertDialog.Builder(this@MainActivity)
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                         .setTitle("Third-party activity · ${value.size}")
                         .setMessage(message)
                         .setPositiveButton("OK", null)
@@ -8332,7 +9909,7 @@ class MainActivity : AppCompatActivity() {
                 val current = entry.value as? Boolean
                 val options = arrayOf("Ask every time", "Allow", "Block")
                 val checked = when (current) { true -> 1; false -> 2; else -> 0 }
-                android.app.AlertDialog.Builder(this)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                     .setTitle(origin + if (notification) " · Notifications" else " · Location")
                     .setSingleChoiceItems(options, checked) { choiceDialog, which ->
                         if (which == 0) {
@@ -8368,10 +9945,13 @@ class MainActivity : AppCompatActivity() {
             "Cached files",
             "Website storage",
             "Tracking prevention records",
-            "Website icons"
+            "Website icons",
+            "Download history",
+            "Site permissions & JS rules",
+            "HSTS security cache"
         )
-        val checked = booleanArrayOf(true, true, true, true, true, false)
-        android.app.AlertDialog.Builder(this)
+        val checked = booleanArrayOf(true, true, true, true, true, false, false, false, false)
+        com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
             .setTitle("Clear browsing data")
             .setMultiChoiceItems(labels, checked) { _, which, isChecked -> checked[which] = isChecked }
             .setNegativeButton("Cancel", null)
@@ -8425,6 +10005,20 @@ class MainActivity : AppCompatActivity() {
                     contexts.forEach { runCatching { it.clearFavicons() } }
                     java.io.File(filesDir, "home-shortcut-favicons").deleteRecursively()
                     refreshHomeShortcuts()
+                }
+                if (checked[6]) {
+                    downloadItems.clear()
+                    getSharedPreferences("zero_download_history", MODE_PRIVATE).edit().clear().apply()
+                    renderDownloadManager()
+                }
+                if (checked[7]) {
+                    getSharedPreferences("zero_website_permissions", MODE_PRIVATE).edit().clear().apply()
+                    getSharedPreferences("zero_javascript_rules", MODE_PRIVATE).edit().clear().apply()
+                    getSharedPreferences(SiteShieldPolicy.PREFS_NAME, MODE_PRIVATE).edit().clear().apply()
+                    (application as ZeroBrowserApplication).refreshNotificationPermissions()
+                }
+                if (checked[8]) {
+                    types.add(WebsiteDataType.HSTS)
                 }
 
                 if (types.isEmpty()) {
@@ -8515,7 +10109,7 @@ class MainActivity : AppCompatActivity() {
                         hint = "example.com"
                         setSingleLine(true)
                     }
-                    android.app.AlertDialog.Builder(this)
+                    com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                         .setTitle("Add website rule")
                         .setMessage("Enter a hostname without a path.")
                         .setView(input)
@@ -8544,7 +10138,7 @@ class MainActivity : AppCompatActivity() {
                 val rule = rules.getOrNull(index) ?: return@showManagerList
                 val options = arrayOf("Use global default", "Allow JavaScript", "Block JavaScript")
                 val current = when (rule.value as? Boolean) { true -> 1; false -> 2; null -> 0 }
-                android.app.AlertDialog.Builder(this)
+                com.google.android.material.dialog.MaterialAlertDialogBuilder(themedContext())
                     .setTitle(rule.key)
                     .setSingleChoiceItems(options, current) { choiceDialog, which ->
                         if (which == 0) prefs.edit().remove(rule.key).apply()
@@ -8722,7 +10316,6 @@ class MainActivity : AppCompatActivity() {
             background = android.graphics.drawable.GradientDrawable().apply {
                 cornerRadius = 20.dp.toFloat()
                 setColor(themedColor(com.google.android.material.R.attr.colorSurfaceContainer, R.color.zero_surface))
-                setStroke(1.dp, themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_hint))
             }
         }
         val popup = PopupWindow(menu, 270.dp, -2, true).apply {
@@ -8804,20 +10397,33 @@ class MainActivity : AppCompatActivity() {
         homeSearchInput?.text?.clear()
         refreshHomeShortcuts()
         homeTabs.add(browser)
+        offlineErrorByTab.remove(browser)
+        syncOfflineErrorOverlay()
         userStoppedTabs.add(browser)
         tabScrollPositions.remove(browser)
         removeTabPreview(browser)
         browser.stopLoading()
         loadingTabs.remove(browser)
+        browser.evaluateJavascript(
+            "(() => { document.querySelectorAll('video,audio').forEach(m => { try { m.pause(); } catch (_) {} }); })()",
+            null
+        )
+        audioPlayingTabs.remove(browser)
+        bottomNavRevealed = false
+        setToolbarCompact(false)
         browser.visibility = View.GONE
         homeScreen.visibility = View.VISIBLE
-        setTopToolbarVisible(visible = false, animate = wasOnWebPage)
+        setTopToolbarVisible(visible = isBottomAddressBar(), animate = !isBottomAddressBar() && wasOnWebPage)
+        pageMenuButton.visibility = View.GONE
+        reloadButton.visibility = View.GONE
+        addressBar.hint = if (browser in privateTabs) "Search privately or enter URL" else "Search or enter website"
         updateLoadingUi()
         addressBar.text.clear()
         clearAddressBarFocus()
         hideAddressBarKeyboard()
         updateSecurityIndicator(browser, "")
         updateNavigationButtons()
+        syncBottomChromeStyle(animate = false)
         updateKeepScreenOn()
     }
 
@@ -9032,7 +10638,7 @@ class MainActivity : AppCompatActivity() {
 
         getSharedPreferences("zero_browser_session", MODE_PRIVATE)
             .edit()
-            .putString("tabs", entries.toString())
+            .putString("tabs", SecureStorage.encrypt(entries.toString()))
             .putInt("active_index", savedActiveIndex)
             .apply()
     }
@@ -9040,7 +10646,7 @@ class MainActivity : AppCompatActivity() {
     private fun restoreBrowserSession() {
         val prefs = getSharedPreferences("zero_browser_session", MODE_PRIVATE)
         val savedEntries = try {
-            org.json.JSONArray(prefs.getString("tabs", "[]"))
+            org.json.JSONArray(SecureStorage.decrypt(prefs.getString("tabs", "[]")) ?: "[]")
         } catch (_: Exception) {
             return
         }
@@ -9125,8 +10731,118 @@ class MainActivity : AppCompatActivity() {
         switchToTab(activeTabIndex)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val savedTheme = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getString("theme_mode", "system")
+        if (savedTheme == "system") {
+            applyThemeToLiveUi("system")
+        }
+    }
+
+    private fun applyThemeToLiveUi(themeKey: String? = null) {
+        val key = themeKey ?: getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getString("theme_mode", "system")
+        AppCompatDelegate.setDefaultNightMode(resolveNightMode(key))
+        refreshThemeContext(key)
+
+        val isDark = isDarkModeActive(key)
+        WindowInsetsControllerCompat(window, window.decorView).apply {
+            isAppearanceLightStatusBars = !isDark
+            isAppearanceLightNavigationBars = !isDark
+        }
+
+        val bg = themedColor(com.google.android.material.R.attr.colorSurface, R.color.zero_background)
+        val onSurface = themedColor(com.google.android.material.R.attr.colorOnSurface, R.color.zero_text)
+        val onVariant = themedColor(com.google.android.material.R.attr.colorOnSurfaceVariant, R.color.zero_hint)
+        val primary = themedColor(com.google.android.material.R.attr.colorPrimary, R.color.zero_accent)
+        val surfaceVariant = themedColor(com.google.android.material.R.attr.colorSurfaceVariant, R.color.zero_surface)
+        val surfaceHigh = themedColor(
+            com.google.android.material.R.attr.colorSurfaceContainerHigh,
+            R.color.zero_surface_container_high
+        )
+        val outlineVariant = themedColor(com.google.android.material.R.attr.colorOutlineVariant, R.color.zero_outline_variant)
+
+        if (::rootContainer.isInitialized) rootContainer.setBackgroundColor(bg)
+        if (::toolbar.isInitialized) {
+            toolbar.setBackgroundColor(if (isBottomAddressBar()) android.graphics.Color.TRANSPARENT else bg)
+        }
+        if (::searchBarShape.isInitialized) {
+            searchBarShape.fillColor = android.content.res.ColorStateList.valueOf(surfaceHigh)
+            searchBarShape.strokeWidth = 0f
+        }
+        if (::addressBar.isInitialized) {
+            addressBar.setTextColor(onSurface)
+            addressBar.setHintTextColor(onVariant)
+        }
+        if (::reloadButton.isInitialized) {
+            reloadButton.imageTintList = android.content.res.ColorStateList.valueOf(onSurface)
+        }
+        if (::pageMenuButton.isInitialized) {
+            pageMenuButton.setTextColor(onSurface)
+        }
+        if (::pageProgress.isInitialized) {
+            pageProgress.progressTintList = android.content.res.ColorStateList.valueOf(primary)
+            pageProgress.progressBackgroundTintList = android.content.res.ColorStateList.valueOf(surfaceVariant)
+        }
+        if (::navigationBar.isInitialized) {
+            navigationBar.background = android.graphics.drawable.ColorDrawable(bg)
+            navigationBar.itemIconTintList = android.content.res.ColorStateList(
+                arrayOf(
+                    intArrayOf(android.R.attr.state_checked),
+                    intArrayOf()
+                ),
+                intArrayOf(primary, onVariant)
+            )
+            navigationBar.setItemRippleColor(
+                android.content.res.ColorStateList.valueOf(
+                    androidx.core.graphics.ColorUtils.setAlphaComponent(primary, 20)
+                )
+            )
+            updateTabButton()
+        }
+        if (::browser.isInitialized) {
+            updateSecurityIndicator(browser, browser.url.orEmpty())
+        }
+        if (::shortcutsContainer.isInitialized) {
+            refreshHomeShortcuts()
+        }
+        updateOfflineOverlayTheme()
+
+        val reopenPrivacy = activePrivacySettingsDialog?.isShowing == true
+        val reopenAbout = activeAboutDialog?.isShowing == true
+        val reopenSettings = activeSettingsDialog?.isShowing == true
+        if (reopenPrivacy) {
+            activePrivacySettingsDialog?.setOnDismissListener(null)
+            activePrivacySettingsDialog?.dismiss()
+            activePrivacySettingsDialog = null
+        }
+        if (reopenAbout) {
+            activeAboutDialog?.setOnDismissListener(null)
+            activeAboutDialog?.dismiss()
+            activeAboutDialog = null
+        }
+        if (reopenSettings) {
+            activeSettingsDialog?.setOnDismissListener(null)
+            activeSettingsDialog?.dismiss()
+            activeSettingsDialog = null
+            settingsDialogOpen = false
+            showSettings()
+        }
+        if (reopenPrivacy) {
+            showPrivacyAndSecuritySettings()
+        }
+        if (reopenAbout) {
+            showAboutPage()
+        }
+    }
+
     override fun onResume() {
         super.onResume()
+        configurePreferred120HzDisplayMode()
+        wipeExpiredPrivateTabsIfNeeded()
+        updateWindowSecureFlag()
+        enforceAppLockIfNeeded()
         val shouldCheckRules = synchronized(adblockRulesLock) { adblockRulesFuture == null }
         if (shouldCheckRules) {
             refreshAdblockRulesForOpenTabs()
@@ -9142,17 +10858,152 @@ class MainActivity : AppCompatActivity() {
         if (!clearSessionOnExit) {
             saveBrowserSession()
         }
+        if (!isChangingConfigurations) {
+            lastBackgroundedAtMs = System.currentTimeMillis()
+            if (isPowerSaveMode() || isLowRamOrSmallHeapDevice()) {
+                for (tab in tabs.toList()) {
+                    if (tab !== browser && tab !in audioPlayingTabs && tab in loadingTabs) {
+                        tab.stopLoading()
+                        loadingTabs.remove(tab)
+                    }
+                }
+            }
+            if (getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+                    .getBoolean("app_lock_enabled", false)
+            ) {
+                isAppLocked = true
+            }
+        }
         super.onStop()
     }
 
+    private fun wipeExpiredPrivateTabsIfNeeded() {
+        val bgAt = lastBackgroundedAtMs
+        lastBackgroundedAtMs = 0L
+        if (bgAt <= 0L) return
+        val autoWipe = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getBoolean("private_tabs_auto_wipe", false)
+        if (!autoWipe || privateTabs.isEmpty()) return
+        if (System.currentTimeMillis() - bgAt < 5L * 60L * 1000L) return
+
+        for (i in tabs.indices.reversed()) {
+            if (tabs[i] in privateTabs) {
+                closeTab(i)
+            }
+        }
+        clearPrivateDownloads()
+        Toast.makeText(
+            this,
+            "Private tabs closed after inactivity",
+            Toast.LENGTH_SHORT
+        ).show()
+    }
+
+    private fun enforceAppLockIfNeeded() {
+        val lockEnabled = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+            .getBoolean("app_lock_enabled", false)
+        if (!lockEnabled) {
+            isAppLocked = false
+            updateWindowSecureFlag()
+            return
+        }
+        if (!isAppLocked || isBiometricPromptShowing) return
+
+        if (::pageContainer.isInitialized) pageContainer.visibility = View.INVISIBLE
+        if (::homeScreen.isInitialized) homeScreen.visibility = View.INVISIBLE
+        updateWindowSecureFlag()
+
+        isBiometricPromptShowing = true
+        val authenticators = android.hardware.biometrics.BiometricManager.Authenticators.BIOMETRIC_STRONG or
+            android.hardware.biometrics.BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        val prompt = android.hardware.biometrics.BiometricPrompt.Builder(this)
+            .setTitle("Unlock Zero Browser")
+            .setSubtitle("Verify your identity to access your browser")
+            .setAllowedAuthenticators(authenticators)
+            .build()
+        prompt.authenticate(
+            android.os.CancellationSignal(),
+            mainExecutor,
+            object : android.hardware.biometrics.BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(
+                    result: android.hardware.biometrics.BiometricPrompt.AuthenticationResult
+                ) {
+                    isBiometricPromptShowing = false
+                    isAppLocked = false
+                    updateWindowSecureFlag()
+                    if (::pageContainer.isInitialized) pageContainer.visibility = View.VISIBLE
+                    if (::homeScreen.isInitialized && ::browser.isInitialized) {
+                        homeScreen.visibility = if (browser in homeTabs) View.VISIBLE else View.GONE
+                    }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    isBiometricPromptShowing = false
+                    finish()
+                }
+            }
+        )
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_LOW) {
+            tabPreviewCache.evictAll()
+            tabScrollPositions.clear()
+        } else if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            tabPreviewCache.trimToSize((tabPreviewCache.maxSize() / 2).coerceAtLeast(1))
+        }
+        if (level >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+            for (tab in tabs.toList()) {
+                if (tab !== browser && tab !in audioPlayingTabs && tab in loadingTabs) {
+                    tab.stopLoading()
+                    loadingTabs.remove(tab)
+                }
+            }
+        }
+    }
+
+    override fun onLowMemory() {
+        super.onLowMemory()
+        tabPreviewCache.evictAll()
+        tabScrollPositions.clear()
+    }
+
     override fun onDestroy() {
-        adblockHandler.removeCallbacks(statsFlushRunnable)
+        if (powerSaveReceiverRegistered) {
+            runCatching { unregisterReceiver(powerSaveReceiver) }
+            powerSaveReceiverRegistered = false
+        }
+        if (networkCallbackRegistered) {
+            runCatching {
+                getSystemService(android.net.ConnectivityManager::class.java)
+                    ?.unregisterNetworkCallback(connectivityNetworkCallback)
+            }
+            networkCallbackRegistered = false
+        }
+        offlineErrorByTab.clear()
+        adblockHandler.removeCallbacksAndMessages(null)
         PrivacyDashboardStats.flushPending(
             getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
         )
         activeSettingsDialog?.setOnDismissListener(null)
         activeSettingsDialog?.dismiss()
         activeSettingsDialog = null
+        activePrivacySettingsDialog?.setOnDismissListener(null)
+        activePrivacySettingsDialog?.dismiss()
+        activePrivacySettingsDialog = null
+        activeAboutDialog?.setOnDismissListener(null)
+        activeAboutDialog?.dismiss()
+        activeAboutDialog = null
+        activeSslErrorDialog?.dismiss()
+        activeSslErrorDialog = null
+        pendingHttpAuthDialogs.forEach { (handler, dialog) ->
+            dialog.dismiss()
+            handler.cancel()
+        }
+        pendingHttpAuthDialogs.clear()
+        jsDialogCountsByTab.clear()
+        jsDialogSuppressedTabs.clear()
         findDialog?.dismiss()
         clearPrivateDownloads()
         adblockRulesFuture?.cancel(true)
@@ -9228,13 +11079,16 @@ class MainActivity : AppCompatActivity() {
     private fun configurePreferred120HzDisplayMode() {
         val currentDisplay = display ?: return
         val currentMode = currentDisplay.mode ?: return
-        val bestMode = currentDisplay.supportedModes
+        val sameResModes = currentDisplay.supportedModes
             .filter { it.physicalWidth == currentMode.physicalWidth && it.physicalHeight == currentMode.physicalHeight }
-            .maxByOrNull { it.refreshRate }
-            ?: return
-        if (bestMode.modeId != currentMode.modeId) {
+        val targetMode = if (isPowerSaveMode()) {
+            sameResModes.minByOrNull { kotlin.math.abs(it.refreshRate - 60f) }
+        } else {
+            sameResModes.maxByOrNull { it.refreshRate }
+        } ?: return
+        if (targetMode.modeId != currentMode.modeId) {
             window.attributes = window.attributes.apply {
-                preferredDisplayModeId = bestMode.modeId
+                preferredDisplayModeId = targetMode.modeId
             }
         }
     }

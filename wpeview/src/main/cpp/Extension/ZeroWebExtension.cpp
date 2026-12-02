@@ -30,6 +30,8 @@ ZeroAdblockEngine* zero_adblock_engine_create_from_files(const char* pathsJson, 
 void zero_adblock_engine_destroy(ZeroAdblockEngine* engine);
 ZeroAdblockFastResult zero_adblock_engine_check_request_fast(
     const ZeroAdblockEngine* engine, const char* url, const char* sourceUrl, const char* requestType);
+ZeroAdblockFastResult zero_adblock_engine_check_request_v2(const ZeroAdblockEngine* engine, const char* url,
+    const char* sourceUrl, const char* requestType, const char* httpMethod, bool aggressive);
 void zero_adblock_free_fast_result(ZeroAdblockFastResult result);
 }
 
@@ -42,6 +44,7 @@ struct PagePrivacyFlags {
     bool adblockEnabled {false};
     bool scriptBlockEnabled {false};
     bool cookieBlockEnabled {false};
+    bool aggressiveAdblock {false};
 };
 
 struct EngineDeleter {
@@ -119,8 +122,41 @@ bool uriPathHasSuffix(const char* uri, const char* suffix)
     return g_ascii_strncasecmp(end - slen, suffix, slen) == 0;
 }
 
+const char* inferRequestTypeFromFetchDest(SoupMessageHeaders* headers)
+{
+    const char* fetchDest = headers ? soup_message_headers_get_one(headers, "Sec-Fetch-Dest") : nullptr;
+    if (!fetchDest || !*fetchDest)
+        return nullptr;
+
+    static constexpr std::pair<const char*, const char*> kFetchDestMap[] = {
+        {"script", "script"},
+        {"worker", "script"},
+        {"sharedworker", "script"},
+        {"style", "stylesheet"},
+        {"image", "image"},
+        {"font", "font"},
+        {"video", "media"},
+        {"audio", "media"},
+        {"document", "document"},
+        {"iframe", "subdocument"},
+        {"empty", "xmlhttprequest"},
+    };
+    for (const auto& entry : kFetchDestMap) {
+        if (g_ascii_strcasecmp(fetchDest, entry.first) == 0)
+            return entry.second;
+    }
+    return nullptr;
+}
+
 const char* inferRequestType(const char* reqUri, SoupMessageHeaders* headers)
 {
+    if (reqUri && (g_ascii_strncasecmp(reqUri, "ws://", 5) == 0 || g_ascii_strncasecmp(reqUri, "wss://", 6) == 0))
+        return "websocket";
+    const char* upgrade = headers ? soup_message_headers_get_one(headers, "Upgrade") : nullptr;
+    if (upgrade && asciiContainsCaseInsensitive(upgrade, "websocket"))
+        return "websocket";
+    if (const char* mapped = inferRequestTypeFromFetchDest(headers))
+        return mapped;
     const char* accept = headers ? soup_message_headers_get_one(headers, "Accept") : nullptr;
     if (accept
         && (g_ascii_strncasecmp(accept, "text/html", 9) == 0
@@ -267,6 +303,99 @@ bool isYouTubePlaybackKeepaliveRequest(const char* reqUri)
         [pathStart](const char* prefix) { return std::strncmp(pathStart, prefix, std::strlen(prefix)) == 0; });
 }
 
+void applyRequestPrivacyHeaders(SoupMessageHeaders* headers, const PagePrivacyFlags& flags, const char* reqUri)
+{
+    if (!headers)
+        return;
+    if (flags.sendGpc)
+        soup_message_headers_replace(headers, "Sec-GPC", "1");
+    if (flags.sendDnt)
+        soup_message_headers_replace(headers, "DNT", "1");
+    if (flags.stripReferrer)
+        applyStrictOriginWhenCrossOriginReferrer(headers, reqUri);
+}
+
+bool isLikelyAdRequestUrl(const char* reqUri)
+{
+    if (!reqUri || !*reqUri)
+        return false;
+    static constexpr const char* kAdTokens[] = {
+        "doubleclick.",
+        "googlesyndication.",
+        "googleadservices.",
+        "adservice.google.",
+        "amazon-adsystem.",
+        "adnxs.",
+        "adsrvr.",
+        "adform.",
+        "taboola.",
+        "outbrain.",
+        "criteo.",
+        "pubmatic.",
+        "rubiconproject.",
+        "openx.",
+        "casalemedia.",
+        "sharethrough.",
+        "adcolony.",
+        "applovin.",
+        "unityads.",
+        "vungle.",
+        "chartboost.",
+        "mopub.",
+        "inmobi.",
+        "an.yandex.",
+        "yandexadexchange.",
+        "adfox.",
+        "begun.",
+        "direct.yandex.",
+        "ads-twitter.",
+        "ads.yahoo.",
+        "px.ads.linkedin.",
+        "/pagead/",
+        "/ads/",
+        "/adserver/",
+        "/banners/",
+        "/reklama/",
+        "/teaser/",
+        "/popunder",
+        "/ads.js",
+        "/showads.js",
+        "/adview",
+        "/adclick",
+        "/advertisement/",
+        "/advert/",
+    };
+    return std::any_of(std::begin(kAdTokens), std::end(kAdTokens),
+        [reqUri](const char* token) { return asciiContainsCaseInsensitive(reqUri, token); });
+}
+
+gint32 classifyBlockedCategory(const char* reqUri, const char* reqType)
+{
+    if (isLikelyAdRequestUrl(reqUri))
+        return 0;
+    const bool isScriptOrTrackerType = std::strcmp(reqType, "script") == 0
+        || std::strcmp(reqType, "xmlhttprequest") == 0 || std::strcmp(reqType, "websocket") == 0;
+    return isScriptOrTrackerType ? 1 : 0;
+}
+
+gboolean handleMatchedAdblockRequest(
+    guint64 pageId, SoupMessageHeaders* headers, const PagePrivacyFlags& flags, const char* reqUri, const char* reqType)
+{
+    if (headers && flags.cookieBlockEnabled && soup_message_headers_get_one(headers, "Cookie")) {
+        soup_message_headers_remove(headers, "Cookie");
+        reportAdblockHit(pageId, 2, reqUri);
+    }
+    if (headers) {
+        soup_message_headers_remove(headers, "Authorization");
+        soup_message_headers_remove(headers, "Referer");
+    }
+    if (std::strcmp(reqType, "document") != 0) {
+        reportAdblockHit(pageId, classifyBlockedCategory(reqUri, reqType), reqUri);
+        return TRUE;
+    }
+    return FALSE;
+}
+
 gboolean onSendRequest(
     WebKitWebPage* page, WebKitURIRequest* request, WebKitURIResponse* /*redirectedResponse*/, gpointer /*userData*/)
 {
@@ -274,21 +403,21 @@ gboolean onSendRequest(
         return FALSE;
 
     const char* reqUri = webkit_uri_request_get_uri(request);
-    if (!reqUri || (g_ascii_strncasecmp(reqUri, "http://", 7) != 0 && g_ascii_strncasecmp(reqUri, "https://", 8) != 0))
+    if (!reqUri)
+        return FALSE;
+    const bool isHttp = g_ascii_strncasecmp(reqUri, "http://", 7) == 0
+        || g_ascii_strncasecmp(reqUri, "https://", 8) == 0;
+    const bool isWs = g_ascii_strncasecmp(reqUri, "ws://", 5) == 0
+        || g_ascii_strncasecmp(reqUri, "wss://", 6) == 0;
+    if (!isHttp && !isWs)
         return FALSE;
 
     const guint64 pageId = webkit_web_page_get_id(page);
     const PagePrivacyFlags flags = flagsForPage(pageId);
 
     SoupMessageHeaders* headers = webkit_uri_request_get_http_headers(request);
-    if (headers) {
-        if (flags.sendGpc)
-            soup_message_headers_replace(headers, "Sec-GPC", "1");
-        if (flags.sendDnt)
-            soup_message_headers_replace(headers, "DNT", "1");
-        if (flags.stripReferrer)
-            applyStrictOriginWhenCrossOriginReferrer(headers, reqUri);
-    }
+    if (isHttp)
+        applyRequestPrivacyHeaders(headers, flags, reqUri);
 
     if (!flags.adblockEnabled || isYouTubePlaybackKeepaliveRequest(reqUri))
         return FALSE;
@@ -300,10 +429,14 @@ gboolean onSendRequest(
     const char* pageUri = webkit_web_page_get_uri(page);
     const char* reqType = inferRequestType(reqUri, headers);
     const bool isDocument = std::strcmp(reqType, "document") == 0;
+    if (std::strcmp(reqType, "script") == 0 && !flags.scriptBlockEnabled)
+        return FALSE;
     const char* sourceUri
         = (!isDocument && pageUri && *pageUri && g_ascii_strncasecmp(pageUri, "http", 4) == 0) ? pageUri : reqUri;
+    const char* httpMethod = webkit_uri_request_get_http_method(request);
 
-    const ZeroAdblockFastResult result = zero_adblock_engine_check_request_fast(engine.get(), reqUri, sourceUri, reqType);
+    const ZeroAdblockFastResult result = zero_adblock_engine_check_request_v2(
+        engine.get(), reqUri, sourceUri, reqType, httpMethod ? httpMethod : "GET", flags.aggressiveAdblock);
     const bool matched = result.matched;
     std::string rewritten = result.rewritten_url ? std::string(result.rewritten_url) : std::string();
     zero_adblock_free_fast_result(result);
@@ -313,24 +446,7 @@ gboolean onSendRequest(
         reportAdblockHit(pageId, 3, reqUri);
     }
 
-    if (matched) {
-        if (headers && flags.cookieBlockEnabled && soup_message_headers_get_one(headers, "Cookie")) {
-            soup_message_headers_remove(headers, "Cookie");
-            reportAdblockHit(pageId, 2, reqUri);
-        }
-        if (headers) {
-            soup_message_headers_remove(headers, "Authorization");
-            soup_message_headers_remove(headers, "Referer");
-        }
-        if (!isDocument) {
-            const gint32 category
-                = (std::strcmp(reqType, "script") == 0 || std::strcmp(reqType, "xmlhttprequest") == 0) ? 1 : 0;
-            reportAdblockHit(pageId, category, reqUri);
-            return TRUE;
-        }
-    }
-
-    return FALSE;
+    return matched ? handleMatchedAdblockRequest(pageId, headers, flags, reqUri, reqType) : FALSE;
 }
 
 void onPageFinalized(gpointer data, GObject* /*whereTheObjectWas*/)
@@ -362,7 +478,7 @@ gboolean onExtensionUserMessage(
     if (!name || !params)
         return FALSE;
 
-    if (std::strcmp(name, "set-page-policy") == 0 && g_variant_is_of_type(params, G_VARIANT_TYPE("(tbbbbbb)"))) {
+    if (std::strcmp(name, "set-page-policy") == 0 && g_variant_is_of_type(params, G_VARIANT_TYPE("(tbbbbbbb)"))) {
         guint64 pageId = 0;
         gboolean sendGpc = FALSE;
         gboolean sendDnt = FALSE;
@@ -370,10 +486,11 @@ gboolean onExtensionUserMessage(
         gboolean adblockEnabled = FALSE;
         gboolean scriptBlockEnabled = FALSE;
         gboolean cookieBlockEnabled = FALSE;
-        g_variant_get(params, "(tbbbbbb)", &pageId, &sendGpc, &sendDnt, &stripReferrer, &adblockEnabled,
-            &scriptBlockEnabled, &cookieBlockEnabled);
+        gboolean aggressiveAdblock = FALSE;
+        g_variant_get(params, "(tbbbbbbb)", &pageId, &sendGpc, &sendDnt, &stripReferrer, &adblockEnabled,
+            &scriptBlockEnabled, &cookieBlockEnabled, &aggressiveAdblock);
         PagePrivacyFlags flags {sendGpc != FALSE, sendDnt != FALSE, stripReferrer != FALSE, adblockEnabled != FALSE,
-            scriptBlockEnabled != FALSE, cookieBlockEnabled != FALSE};
+            scriptBlockEnabled != FALSE, cookieBlockEnabled != FALSE, aggressiveAdblock != FALSE};
         std::lock_guard<std::mutex> lock(g_stateMutex);
         if (pageId == 0)
             g_defaultFlags = flags;
@@ -386,9 +503,18 @@ gboolean onExtensionUserMessage(
         const char* datCachePath = nullptr;
         const char* rawPathsJson = nullptr;
         g_variant_get(params, "(&s&s)", &datCachePath, &rawPathsJson);
-        std::lock_guard<std::mutex> lock(g_stateMutex);
-        g_loadedEngineKey.clear();
-        reloadEngineLocked(datCachePath, rawPathsJson);
+        std::string dat = datCachePath ? datCachePath : "";
+        std::string raw = rawPathsJson ? rawPathsJson : "";
+        if (!raw.empty()) {
+            ZeroAdblockEngine* created
+                = zero_adblock_engine_create_from_files(raw.c_str(), dat.empty() ? nullptr : dat.c_str());
+            if (created) {
+                auto nextEngine = std::shared_ptr<ZeroAdblockEngine>(created, EngineDeleter {});
+                std::lock_guard<std::mutex> lock(g_stateMutex);
+                g_adblockEngine = std::move(nextEngine);
+                g_loadedEngineKey = dat + "\n" + raw;
+            }
+        }
         return TRUE;
     }
 
@@ -409,19 +535,20 @@ extern "C" G_MODULE_EXPORT void webkit_web_process_extension_initialize_with_use
         if (userData) {
             // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
             GVariant* mutableData = const_cast<GVariant*>(userData);
-            if (g_variant_is_of_type(mutableData, G_VARIANT_TYPE("(bbbbbbss)"))) {
+            if (g_variant_is_of_type(mutableData, G_VARIANT_TYPE("(bbbbbbbss)"))) {
                 gboolean sendGpc = FALSE;
                 gboolean sendDnt = FALSE;
                 gboolean stripReferrer = FALSE;
                 gboolean adblockEnabled = FALSE;
                 gboolean scriptBlockEnabled = FALSE;
                 gboolean cookieBlockEnabled = FALSE;
+                gboolean aggressiveAdblock = FALSE;
                 const char* datCachePath = nullptr;
                 const char* rawPathsJson = nullptr;
-                g_variant_get(mutableData, "(bbbbbb&s&s)", &sendGpc, &sendDnt, &stripReferrer, &adblockEnabled,
-                    &scriptBlockEnabled, &cookieBlockEnabled, &datCachePath, &rawPathsJson);
+                g_variant_get(mutableData, "(bbbbbbb&s&s)", &sendGpc, &sendDnt, &stripReferrer, &adblockEnabled,
+                    &scriptBlockEnabled, &cookieBlockEnabled, &aggressiveAdblock, &datCachePath, &rawPathsJson);
                 g_defaultFlags = {sendGpc != FALSE, sendDnt != FALSE, stripReferrer != FALSE, adblockEnabled != FALSE,
-                    scriptBlockEnabled != FALSE, cookieBlockEnabled != FALSE};
+                    scriptBlockEnabled != FALSE, cookieBlockEnabled != FALSE, aggressiveAdblock != FALSE};
                 reloadEngineLocked(datCachePath, rawPathsJson);
             }
         }

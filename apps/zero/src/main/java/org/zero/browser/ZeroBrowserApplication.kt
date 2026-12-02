@@ -13,9 +13,18 @@ class ZeroBrowserApplication : WPEApplication() {
 
     override fun onCreate() {
         super.onCreate()
-        DynamicColors.applyToActivitiesIfAvailable(this)
-
         if (processKind == ProcessKind.MAIN) {
+            val savedTheme = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)
+                .getString("theme_mode", "system")
+            androidx.appcompat.app.AppCompatDelegate.setDefaultNightMode(
+                when (savedTheme) {
+                    "light" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_NO
+                    "dark" -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_YES
+                    else -> androidx.appcompat.app.AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+                }
+            )
+            DynamicColors.applyToActivitiesIfAvailable(this)
+
             browserContext = WebContext(this, false, false)
 
             val privacyPreferences = getSharedPreferences("zero_browser_settings", MODE_PRIVATE)

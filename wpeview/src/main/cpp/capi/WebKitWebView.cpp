@@ -441,6 +441,7 @@ struct WebKitWebViewBridge {
     bool m_scriptBlockEnabled {true};
     bool m_cosmeticEnabled {true};
     bool m_cookieBlockEnabled {true};
+    bool m_aggressiveAdblock {false};
     guint64 m_pageId {0};
     WebKitUserScript* m_privacyUserScript {nullptr};
     WebKitUserScript* m_adblockPageScript {nullptr};
@@ -523,6 +524,7 @@ static WebKitWebViewBridge* webViewBridge(WebKitWebView* webView)
     return static_cast<WebKitWebViewBridge*>(g_object_get_qdata(G_OBJECT(webView), webViewBridgeQuark()));
 }
 
+static void syncExtensionPageId(WebKitWebViewBridge* bridge);
 static void notifyAdblockBlocked(WebKitWebViewBridge* bridge, jint category, const char* url);
 
 // Outgoing request header/URL mutations and subresource blocking are enforced directly in
@@ -671,7 +673,7 @@ public:
             JNI::NativeMethod<void(jlong, jstring)>("nativeSetDocumentStartScript", nativeSetDocumentStartScript),
             JNI::NativeMethod<void(jlong, jboolean, jboolean, jboolean)>(
                 "nativeSetPrivacyRequestPolicy", nativeSetPrivacyRequestPolicy),
-            JNI::NativeMethod<void(jlong, jboolean, jboolean, jboolean, jboolean)>(
+            JNI::NativeMethod<void(jlong, jboolean, jboolean, jboolean, jboolean, jboolean)>(
                 "nativeSetAdblockPolicy", nativeSetAdblockPolicy),
             JNI::NativeMethod<jlong(jlong)>("nativeGetWPEView", nativeGetWPEView),
             JNI::NativeMethod<void(jlong, jdouble)>("nativeSetZoomLevel", nativeSetZoomLevel),
@@ -747,8 +749,8 @@ public:
     const JNI::Method<LoginFormCallback> m_onLoginFormSubmitted;
 
 private:
-    static bool handleNavigationAdblock(
-        WebKitWebView* webView, WebKitWebViewBridge* bridge, const char* uri, bool isMainFrame, bool isNewWindow);
+    static bool handleNavigationAdblock(WebKitWebView* webView, WebKitWebViewBridge* bridge, const char* uri,
+        bool isMainFrame, bool isNewWindow, bool isAppLoad);
     static void applyPageAdblockCosmetics(WebKitWebViewBridge* bridge, const char* pageUrl);
     static gboolean onAdblockScriptMessage(
         WebKitUserContentManager*, JSCValue* value, WebKitScriptMessageReply* reply, WebKitWebViewBridge* bridge);
@@ -856,7 +858,8 @@ private:
     static void nativeSetPrivacyRequestPolicy(
         JNIEnv*, jobject, jlong nativePtr, jboolean sendGPC, jboolean sendDNT, jboolean stripReferrer);
     static void nativeSetAdblockPolicy(JNIEnv*, jobject, jlong nativePtr, jboolean adblockEnabled,
-        jboolean scriptBlockEnabled, jboolean cosmeticEnabled, jboolean cookieBlockEnabled);
+        jboolean scriptBlockEnabled, jboolean cosmeticEnabled, jboolean cookieBlockEnabled,
+        jboolean aggressiveAdblock);
     static jlong nativeGetWPEView(JNIEnv*, jobject, jlong nativePtr);
     static void nativeSetZoomLevel(JNIEnv*, jobject, jlong nativePtr, jdouble zoomLevel);
     static void nativeSetBackgroundColor(
@@ -901,6 +904,22 @@ static const JNIWebKitWebViewCache& getJNIWebKitWebViewCache()
     return s_singleton;
 }
 
+static void syncExtensionPageId(WebKitWebViewBridge* bridge)
+{
+    if (!bridge || !bridge->m_webView)
+        return;
+    guint64 currentPageId = webkit_web_view_get_page_id(bridge->m_webView);
+    if (currentPageId && currentPageId != bridge->m_pageId) {
+        WebKit::unregisterExtensionWebViewBridge(bridge->m_pageId, bridge);
+        bridge->m_pageId = currentPageId;
+        WebKit::registerExtensionWebViewBridge(bridge->m_pageId, bridge);
+        WebKit::updateExtensionPagePolicy(webkit_web_view_get_context(bridge->m_webView), bridge->m_pageId,
+            bridge->m_sendGlobalPrivacyControl, bridge->m_sendDoNotTrack, bridge->m_stripReferrer,
+            bridge->m_adblockEnabled, bridge->m_scriptBlockEnabled, bridge->m_cookieBlockEnabled,
+            bridge->m_aggressiveAdblock);
+    }
+}
+
 static void notifyAdblockBlocked(WebKitWebViewBridge* bridge, jint category, const char* url)
 {
     if (!bridge || !bridge->m_javaRef)
@@ -912,17 +931,17 @@ static void notifyAdblockBlocked(WebKitWebViewBridge* bridge, jint category, con
     }
 }
 
-bool JNIWebKitWebViewCache::handleNavigationAdblock(
-    WebKitWebView* webView, WebKitWebViewBridge* bridge, const char* uri, bool isMainFrame, bool isNewWindow)
+bool JNIWebKitWebViewCache::handleNavigationAdblock(WebKitWebView* webView, WebKitWebViewBridge* bridge,
+    const char* uri, bool isMainFrame, bool isNewWindow, bool isAppLoad)
 {
     if (!bridge || !bridge->m_adblockEnabled || !uri || !*uri)
         return false;
     auto engine = getGlobalAdblockEngine();
     if (!engine)
         return false;
+    const char* pageUri = webkit_web_view_get_uri(webView);
+    const char* sourceUri = (pageUri && *pageUri) ? pageUri : uri;
     if (isNewWindow || !isMainFrame) {
-        const char* pageUri = webkit_web_view_get_uri(webView);
-        const char* sourceUri = (pageUri && *pageUri) ? pageUri : uri;
         const char* reqType = isNewWindow ? "popup" : "subdocument";
         if (char* raw = zero_adblock_engine_check_request(engine.get(), uri, sourceUri, reqType)) {
             bool blocked = jsonHasTrueFlag(raw, "matched");
@@ -934,8 +953,26 @@ bool JNIWebKitWebViewCache::handleNavigationAdblock(
         }
         return false;
     }
-    if (isMainFrame)
+    if (isMainFrame) {
+        if (!isAppLoad && pageUri && *pageUri && std::strcmp(pageUri, uri) != 0) {
+            bool blocked = false;
+            if (char* raw = zero_adblock_engine_check_request(engine.get(), uri, pageUri, "document")) {
+                blocked = jsonHasTrueFlag(raw, "matched");
+                zero_adblock_free_string(raw);
+            }
+            if (!blocked) {
+                if (char* raw = zero_adblock_engine_check_request(engine.get(), uri, pageUri, "popup")) {
+                    blocked = jsonHasTrueFlag(raw, "matched");
+                    zero_adblock_free_string(raw);
+                }
+            }
+            if (blocked) {
+                notifyAdblockBlocked(bridge, 0, uri);
+                return true;
+            }
+        }
         applyPageAdblockCosmetics(bridge, uri);
+    }
     return false;
 }
 
@@ -1197,6 +1234,7 @@ void JNIWebKitWebViewCache::onClose(WebKitWebView*, WebKitWebViewBridge* bridge)
 void JNIWebKitWebViewCache::onLoadChanged(
     WebKitWebView* webView, WebKitLoadEvent loadEvent, WebKitWebViewBridge* bridge)
 {
+    syncExtensionPageId(bridge);
     // WEBKIT_LOAD_REDIRECTED and WEBKIT_LOAD_COMMITTED are intentionally not surfaced, but a page that commits is
     // reported as visited.
     if (loadEvent == WEBKIT_LOAD_STARTED) {
@@ -1742,6 +1780,7 @@ static void notifyMainFrameNavigation(WebKitWebViewBridge* bridge, const char* u
 gboolean JNIWebKitWebViewCache::onDecideNavigationPolicy(
     WebKitWebView* webView, WebKitPolicyDecision* decision, bool isNewWindow, WebKitWebViewBridge* bridge)
 {
+    syncExtensionPageId(bridge);
     auto* action = webkit_navigation_policy_decision_get_navigation_action(WEBKIT_NAVIGATION_POLICY_DECISION(decision));
     if (!action)
         return FALSE;
@@ -1770,7 +1809,7 @@ gboolean JNIWebKitWebViewCache::onDecideNavigationPolicy(
     bridge = webViewBridge(webView);
     if (!bridge)
         return FALSE;
-    if (handleNavigationAdblock(webView, bridge, uri, isMainFrame, isNewWindow)) {
+    if (handleNavigationAdblock(webView, bridge, uri, isMainFrame, isNewWindow, isAppLoad)) {
         webkit_policy_decision_ignore(decision);
         return TRUE;
     }
@@ -3058,15 +3097,17 @@ void JNIWebKitWebViewCache::nativeSetPrivacyRequestPolicy(
     bridge->m_sendGlobalPrivacyControl = sendGPC;
     bridge->m_sendDoNotTrack = sendDNT;
     bridge->m_stripReferrer = stripReferrer;
+    syncExtensionPageId(bridge);
     if (bridge->m_webView) {
         WebKit::updateExtensionPagePolicy(webkit_web_view_get_context(bridge->m_webView), bridge->m_pageId,
             bridge->m_sendGlobalPrivacyControl, bridge->m_sendDoNotTrack, bridge->m_stripReferrer,
-            bridge->m_adblockEnabled, bridge->m_scriptBlockEnabled, bridge->m_cookieBlockEnabled);
+            bridge->m_adblockEnabled, bridge->m_scriptBlockEnabled, bridge->m_cookieBlockEnabled,
+            bridge->m_aggressiveAdblock);
     }
 }
 
 void JNIWebKitWebViewCache::nativeSetAdblockPolicy(JNIEnv*, jobject, jlong nativePtr, jboolean adblockEnabled,
-    jboolean scriptBlockEnabled, jboolean cosmeticEnabled, jboolean cookieBlockEnabled)
+    jboolean scriptBlockEnabled, jboolean cosmeticEnabled, jboolean cookieBlockEnabled, jboolean aggressiveAdblock)
 {
     auto* bridge = JNI::from_jlong<WebKitWebViewBridge>(nativePtr);
     if (!bridge || !bridge->m_webView)
@@ -3075,9 +3116,11 @@ void JNIWebKitWebViewCache::nativeSetAdblockPolicy(JNIEnv*, jobject, jlong nativ
     bridge->m_scriptBlockEnabled = scriptBlockEnabled;
     bridge->m_cosmeticEnabled = cosmeticEnabled;
     bridge->m_cookieBlockEnabled = cookieBlockEnabled;
+    bridge->m_aggressiveAdblock = aggressiveAdblock;
+    syncExtensionPageId(bridge);
     WebKit::updateExtensionPagePolicy(webkit_web_view_get_context(bridge->m_webView), bridge->m_pageId,
         bridge->m_sendGlobalPrivacyControl, bridge->m_sendDoNotTrack, bridge->m_stripReferrer, bridge->m_adblockEnabled,
-        bridge->m_scriptBlockEnabled, bridge->m_cookieBlockEnabled);
+        bridge->m_scriptBlockEnabled, bridge->m_cookieBlockEnabled, bridge->m_aggressiveAdblock);
     applyPageAdblockCosmetics(bridge, webkit_web_view_get_uri(bridge->m_webView));
 }
 

@@ -31,6 +31,32 @@ object FilterListUpdater {
         "Peter Lowe" to "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=1&mimetype=plaintext"
     )
 
+    private val regionalSources = mapOf(
+        "hi" to ("Regional (India)" to "https://easylist-downloads.adblockplus.org/indianlist.txt"),
+        "es" to ("Regional (Spanish)" to "https://easylist-downloads.adblockplus.org/easylistspanish.txt"),
+        "fr" to ("Regional (French)" to "https://easylist-downloads.adblockplus.org/liste_fr.txt"),
+        "de" to ("Regional (German)" to "https://easylist-downloads.adblockplus.org/easylistgermany.txt"),
+        "ru" to ("Regional (Russian)" to "https://easylist-downloads.adblockplus.org/ruadlist.txt"),
+        "pt" to ("Regional (Portuguese)" to "https://easylist-downloads.adblockplus.org/easylistportuguese.txt"),
+        "ja" to ("Regional (Japanese)" to "https://easylist-downloads.adblockplus.org/japanese-filters.txt"),
+        "zh" to ("Regional (Chinese)" to "https://easylist-downloads.adblockplus.org/easylistchina.txt"),
+        "ko" to ("Regional (Korean)" to "https://easylist-downloads.adblockplus.org/koreanlist.txt"),
+        "ar" to ("Regional (Arabic)" to "https://easylist-downloads.adblockplus.org/liste_ar.txt"),
+        "it" to ("Regional (Italian)" to "https://easylist-downloads.adblockplus.org/easylistitaly.txt"),
+        "pl" to ("Regional (Polish)" to "https://easylist-downloads.adblockplus.org/easylistpolish.txt"),
+        "nl" to ("Regional (Dutch)" to "https://easylist-downloads.adblockplus.org/easylistdutch.txt"),
+        "tr" to ("Regional (Turkish)" to "https://easylist-downloads.adblockplus.org/turkish-filters.txt")
+    )
+
+    fun regionalSourceForLocale(locale: Locale = Locale.getDefault()): Pair<String, String>? {
+        val lang = locale.language.lowercase(Locale.ROOT)
+        return regionalSources[lang]
+    }
+
+    private const val BADWARE_THREAT_FEED_URL =
+        "https://ublockorigin.github.io/uAssets/filters/badware.txt"
+    private const val MAX_THREAT_HOSTS = 50_000
+
     private val resourceTypes = mapOf(
         "script" to "script",
         "image" to "image",
@@ -153,6 +179,19 @@ object FilterListUpdater {
                 }
         }
 
+        // Regional language filter list (based on device locale) when enabled.
+        val regionalEnabled = context.getSharedPreferences("zero_browser_settings", Context.MODE_PRIVATE)
+            .getBoolean("adblock_regional_enabled", true)
+        if (regionalEnabled) {
+            regionalSourceForLocale()?.let { (name, sourceUrl) ->
+                runCatching { download(sourceUrl) }
+                    .onSuccess { collectFromSource(name, it) }
+                    .onFailure {
+                        android.util.Log.w("ZeroBrowser", "Regional filter list $name failed", it)
+                    }
+            }
+        }
+
         if (uniqueRules.isEmpty()) {
             throw IllegalStateException("No valid filter rules were generated")
         }
@@ -251,6 +290,24 @@ object FilterListUpdater {
         }
         File(directory, "compiled-store").deleteRecursively()
 
+        // Best-effort refresh of local Safe Browsing threat hosts feed.
+        runCatching {
+            val badwareContent = download(BADWARE_THREAT_FEED_URL)
+            val threatHosts = extractThreatHosts(badwareContent)
+            if (threatHosts.isNotEmpty()) {
+                val threatFile = File(directory, "threat-hosts.txt")
+                val tmpThreat = File(directory, "threat-hosts.txt.tmp")
+                tmpThreat.writeText(threatHosts.joinToString("\n"), Charsets.UTF_8)
+                Files.move(
+                    tmpThreat.toPath(),
+                    threatFile.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE
+                )
+                SafeBrowsingPolicy.updateDynamicThreatHosts(threatHosts)
+            }
+        }
+
         context.getSharedPreferences("zero_browser_settings", Context.MODE_PRIVATE)
             .edit()
             .putLong("adblock_last_updated_ms", System.currentTimeMillis())
@@ -259,6 +316,38 @@ object FilterListUpdater {
             .apply()
 
         return UpdateResult(generatedRuleCount, downloadedSources, activeFile)
+    }
+
+    fun loadThreatHosts(context: Context): Set<String> {
+        val file = File(File(context.filesDir, "adblock"), "threat-hosts.txt")
+        if (!file.isFile) return emptySet()
+        return runCatching {
+            file.readLines(Charsets.UTF_8)
+                .asSequence()
+                .map { it.trim().lowercase(Locale.ROOT) }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .take(MAX_THREAT_HOSTS)
+                .toHashSet()
+        }.getOrDefault(emptySet())
+    }
+
+    private fun extractThreatHosts(content: String): Set<String> {
+        val hosts = HashSet<String>()
+        for (rawLine in content.lineSequence()) {
+            if (hosts.size >= MAX_THREAT_HOSTS) break
+            val line = rawLine.trim()
+            if (line.isEmpty() || line.startsWith("!") || line.startsWith("#") || line.startsWith("@@")) continue
+            if (!line.startsWith("||")) continue
+            val body = line.removePrefix("||")
+            val caret = body.indexOf('^')
+            if (caret <= 0) continue
+            val host = body.substring(0, caret).lowercase(Locale.ROOT).trimEnd('.')
+            val opts = body.substring(caret + 1).trim()
+            if (opts.isNotEmpty() && opts != "\$document" && opts != "\$all" && opts != "\$doc") continue
+            if (host.contains('/') || host.contains('*') || !host.contains('.')) continue
+            hosts.add(host)
+        }
+        return hosts
     }
 
     private fun download(sourceUrl: String, redirectCount: Int = 0): String {

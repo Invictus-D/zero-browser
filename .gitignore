@@ -139,3 +139,6 @@ keystore.properties
 *.jks
 *.keystore
 dist/
+
+# Rust debug build artifacts
+rust/adblock-ffi/target/debug/

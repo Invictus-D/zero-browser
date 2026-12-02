@@ -46,7 +46,6 @@ internal object BrowserUrlResolver {
         return when (searchEngine) {
             "google" -> "https://www.google.com/search?q=$query"
             "wikipedia" -> "https://en.wikipedia.org/w/index.php?search=$query"
-            "youtube" -> "https://www.youtube.com/results?search_query=$query"
             "bing" -> "https://www.bing.com/search?q=$query"
             "duckduckgo" -> "https://duckduckgo.com/?q=$query"
             "yahoo" -> "https://search.yahoo.com/search?p=$query"
@@ -81,10 +80,47 @@ internal object BrowserUrlResolver {
 
         if (host.isBlank()) return trimmed
 
-        return if (host.startsWith("www.", ignoreCase = true) && host.indexOf('.', 4) > 4) {
-            host.substring(4)
+        val cleanedHost = sanitizeDisplayHost(host)
+        return if (cleanedHost.startsWith("www.", ignoreCase = true) && cleanedHost.indexOf('.', 4) > 4) {
+            cleanedHost.substring(4)
         } else {
-            host
+            cleanedHost
+        }
+    }
+
+    /**
+     * Strips bidi/zero-width spoofing characters and converts suspicious non-ASCII/mixed-script
+     * IDN hosts to Punycode (`xn--...`) to mitigate homograph attacks.
+     */
+    internal fun sanitizeDisplayHost(host: String): String {
+        val noBidi = host.replace(Regex("[\u200B-\u200F\u202A-\u202E\u2066-\u2069\uFEFF]"), "")
+        val hasNonAscii = noBidi.any { it.code > 0x7F }
+        if (!hasNonAscii) return noBidi
+
+        val hasLatin = noBidi.any { ch ->
+            val block = Character.UnicodeBlock.of(ch)
+            block == Character.UnicodeBlock.BASIC_LATIN ||
+                block == Character.UnicodeBlock.LATIN_1_SUPPLEMENT ||
+                block == Character.UnicodeBlock.LATIN_EXTENDED_A ||
+                block == Character.UnicodeBlock.LATIN_EXTENDED_B
+        }
+        val scripts = noBidi
+            .filter { it.code > 0x7F && Character.isLetter(it) }
+            .map { Character.UnicodeScript.of(it.code) }
+            .toSet()
+
+        val suspiciousMixedScript = (hasLatin && scripts.isNotEmpty()) || scripts.size > 1
+        val hasConfusableScript = scripts.any { script ->
+            script == Character.UnicodeScript.CYRILLIC ||
+                script == Character.UnicodeScript.GREEK ||
+                script == Character.UnicodeScript.CHEROKEE ||
+                script == Character.UnicodeScript.ARMENIAN
+        }
+        return if (suspiciousMixedScript || hasConfusableScript) {
+            runCatching { java.net.IDN.toASCII(noBidi, java.net.IDN.ALLOW_UNASSIGNED) }
+                .getOrDefault(noBidi)
+        } else {
+            noBidi
         }
     }
 

@@ -87,6 +87,7 @@ namespace {
         bool adblockEnabled {false};
         bool scriptBlockEnabled {false};
         bool cookieBlockEnabled {false};
+        bool aggressiveAdblock {false};
     };
 
     std::mutex g_extensionBridgeMutex; // NOLINT(cppcoreguidelines-avoid-non-const-global-variables)
@@ -115,10 +116,11 @@ namespace {
         if (!dir.empty())
             webkit_web_context_set_web_process_extensions_directory(context, dir.c_str());
 
-        GVariant* initData = g_variant_new("(bbbbbbss)", static_cast<gboolean>(policy.sendGpc),
+        GVariant* initData = g_variant_new("(bbbbbbbss)", static_cast<gboolean>(policy.sendGpc),
             static_cast<gboolean>(policy.sendDnt), static_cast<gboolean>(policy.stripReferrer),
             static_cast<gboolean>(policy.adblockEnabled), static_cast<gboolean>(policy.scriptBlockEnabled),
-            static_cast<gboolean>(policy.cookieBlockEnabled), dat.c_str(), raw.c_str());
+            static_cast<gboolean>(policy.cookieBlockEnabled), static_cast<gboolean>(policy.aggressiveAdblock),
+            dat.c_str(), raw.c_str());
         webkit_web_context_set_web_process_extensions_initialization_user_data(context, initData);
     }
 
@@ -149,19 +151,20 @@ void setWebProcessExtensionsDirectory(const std::string& directory)
 }
 
 void updateExtensionPagePolicy(WebKitWebContext* context, guint64 pageId, bool sendGpc, bool sendDnt,
-    bool stripReferrer, bool adblockEnabled, bool scriptBlockEnabled, bool cookieBlockEnabled)
+    bool stripReferrer, bool adblockEnabled, bool scriptBlockEnabled, bool cookieBlockEnabled, bool aggressiveAdblock)
 {
     {
         std::lock_guard<std::mutex> lock(g_extensionBridgeMutex);
-        g_defaultExtensionPolicy
-            = {sendGpc, sendDnt, stripReferrer, adblockEnabled, scriptBlockEnabled, cookieBlockEnabled};
+        g_defaultExtensionPolicy = {sendGpc, sendDnt, stripReferrer, adblockEnabled, scriptBlockEnabled,
+            cookieBlockEnabled, aggressiveAdblock};
     }
     if (!context)
         return;
 
-    GVariant* params = g_variant_new("(tbbbbbb)", pageId, static_cast<gboolean>(sendGpc),
+    GVariant* params = g_variant_new("(tbbbbbbb)", pageId, static_cast<gboolean>(sendGpc),
         static_cast<gboolean>(sendDnt), static_cast<gboolean>(stripReferrer), static_cast<gboolean>(adblockEnabled),
-        static_cast<gboolean>(scriptBlockEnabled), static_cast<gboolean>(cookieBlockEnabled));
+        static_cast<gboolean>(scriptBlockEnabled), static_cast<gboolean>(cookieBlockEnabled),
+        static_cast<gboolean>(aggressiveAdblock));
     g_autoptr(WebKitUserMessage) msg
         = WEBKIT_USER_MESSAGE(g_object_ref_sink(webkit_user_message_new("set-page-policy", params)));
     webkit_web_context_send_message_to_all_extensions(context, msg);

@@ -46,7 +46,12 @@ object FilterUpdateScheduler {
     private const val INITIAL_WORK_NAME = "zero-filter-list-initial-update"
 
     fun schedule(context: Context) {
-        val constraints = Constraints.Builder()
+        val periodicConstraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.CONNECTED)
+            .setRequiresBatteryNotLow(true)
+            .build()
+
+        val initialConstraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.CONNECTED)
             .build()
 
@@ -54,7 +59,7 @@ object FilterUpdateScheduler {
             PeriodicWorkRequestBuilder<FilterUpdateWorker>(
                 24, TimeUnit.HOURS
             )
-                .setConstraints(constraints)
+                .setConstraints(periodicConstraints)
                 .setBackoffCriteria(
                     BackoffPolicy.EXPONENTIAL,
                     30,
@@ -73,7 +78,7 @@ object FilterUpdateScheduler {
 
         val initialRequest =
             OneTimeWorkRequestBuilder<FilterUpdateWorker>()
-                .setConstraints(constraints)
+                .setConstraints(initialConstraints)
                 .setBackoffCriteria(
                     BackoffPolicy.EXPONENTIAL,
                     30,

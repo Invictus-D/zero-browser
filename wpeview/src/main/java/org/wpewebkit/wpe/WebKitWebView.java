@@ -1068,8 +1068,15 @@ public final class WebKitWebView {
     /** Configures per-view native adblock, script-blocking, cosmetic, and tracker-cookie blocking policies. */
     public void setAdblockPolicy(boolean adblockEnabled, boolean scriptBlockEnabled, boolean cosmeticEnabled,
                                  boolean cookieBlockEnabled) {
+        setAdblockPolicy(adblockEnabled, scriptBlockEnabled, cosmeticEnabled, cookieBlockEnabled, false);
+    }
+
+    /** Configures per-view native adblock policies including Standard vs Aggressive mode. */
+    public void setAdblockPolicy(boolean adblockEnabled, boolean scriptBlockEnabled, boolean cosmeticEnabled,
+                                 boolean cookieBlockEnabled, boolean aggressiveAdblock) {
         if (mNativePtr != 0)
-            nativeSetAdblockPolicy(mNativePtr, adblockEnabled, scriptBlockEnabled, cosmeticEnabled, cookieBlockEnabled);
+            nativeSetAdblockPolicy(mNativePtr, adblockEnabled, scriptBlockEnabled, cosmeticEnabled,
+                                   cookieBlockEnabled, aggressiveAdblock);
     }
 
     private native void nativeInstallContentFilter(long nativePtr, String storagePath, String rulesJson,
@@ -1085,7 +1092,8 @@ public final class WebKitWebView {
     private native void nativeSetPrivacyRequestPolicy(long nativePtr, boolean sendGPC, boolean sendDNT,
                                                       boolean stripReferrer);
     private native void nativeSetAdblockPolicy(long nativePtr, boolean adblockEnabled, boolean scriptBlockEnabled,
-                                               boolean cosmeticEnabled, boolean cookieBlockEnabled);
+                                               boolean cosmeticEnabled, boolean cookieBlockEnabled,
+                                               boolean aggressiveAdblock);
 
     private native void nativeSetZoomLevel(long nativePtr, double zoomLevel);
     private native void nativeSetBackgroundColor(long nativePtr, float red, float green, float blue, float alpha);
